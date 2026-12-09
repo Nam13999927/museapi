@@ -8,6 +8,8 @@
   <img src="https://img.shields.io/badge/License-MIT-orange" alt="MIT License" />
 </p>
 
+> ⬇️ **Tải bản cài mới nhất:** Vào thẳng trang **[Releases (bản mới nhất)](https://github.com/Nam13999927/museapi/releases/latest)** và tải file `museapi-vX.Y.Z.zip`!
+
 **MuseAPI** biến tài khoản [muse.ai](https://muse.ai/) của chính bạn thành một cổng API chuẩn **OpenAI** (`/v1/chat/completions`, `/v1/responses`, `/v1/images/generations`, `/v1/videos`) và **Anthropic** (`/v1/messages`) chạy **100% cục bộ trên máy của bạn** (`127.0.0.1:18610`), tương thích sẵn **tool calling** cho **Claude Code**, **OpenAI Codex CLI**, **Cline / Roo Code (VS Code & Cursor)**, **OpenCode**, **Aider**.
 
 ---
@@ -29,7 +31,7 @@
 
 ### 1. Windows (Khay hệ thống + Shortcut Desktop)
 
-1. Tải mã nguồn về máy (bấm **Code → Download ZIP** trên GitHub rồi giải nén, hoặc `git clone https://github.com/Nam13999927/museapi.git`).
+1. Tải file `museapi-vX.Y.Z.zip` tại **[Releases](https://github.com/Nam13999927/museapi/releases/latest)** rồi giải nén (hoặc `git clone https://github.com/Nam13999927/museapi.git`).
 2. Mở thư mục vừa giải nén, **bấm đúp `Install-Windows.bat`**.
 3. Sau khi cài xong, bấm đúp biểu tượng **`MuseAPI`** ngoài Desktop để chạy:
    - Chạy ngầm không hiện cửa sổ đen khó chịu, có icon ở khay hệ thống (góc dưới phải).
@@ -38,7 +40,7 @@
 
 ### 2. macOS
 
-1. Tải ZIP và giải nén (hoặc `git clone https://github.com/Nam13999927/museapi.git`).
+1. Tải file `museapi-vX.Y.Z.zip` tại **[Releases](https://github.com/Nam13999927/museapi/releases/latest)** rồi giải nén (hoặc `git clone https://github.com/Nam13999927/museapi.git`).
 2. **Bấm đúp `Install-macOS.command`** (nếu macOS hỏi xác nhận từ nhà phát triển, chuột phải → **Open**).
 3. Bấm đúp **`MuseAPI.command`** ngoài Desktop để khởi động và tự mở trang quản trị đã đăng nhập sẵn.
 
@@ -164,6 +166,12 @@ python scripts/check_public_safe.py
 ```
 
 Bộ lọc sẽ tự động chặn commit/push nếu phát hiện Gmail thật, `m2a_...`, cookie `hatch_sess`, đường dẫn máy cá nhân hoặc file dữ liệu runtime lọt vào git.
+
+Để đóng gói file ZIP sạch và đăng bản mới lên mục **Releases** trên GitHub:
+
+```bash
+python scripts/publish_release.py
+```
 
 ---
 

@@ -3830,8 +3830,8 @@ async function checkUpdates(force = false){
     const localVer = d.local_version || '—';
     if ($('appVersion')) $('appVersion').textContent = 'v' + localVer;
     if ($('verCurrent')) $('verCurrent').textContent = 'v' + localVer;
-    if ($('verRepoLink') && d.repo_url) {
-      $('verRepoLink').href = d.repo_url;
+    if ($('verRepoLink') && (d.release_url || d.repo_url)) {
+      $('verRepoLink').href = d.release_url || d.repo_url;
       $('verRepoLink').style.display = '';
     }
     if (d.local_only) {
@@ -3858,7 +3858,7 @@ async function checkUpdates(force = false){
           $('updateBannerTitle').innerHTML = `<b>${esc(t(`New MuseAPI v${d.remote_version} available`))}</b> <span class="tag">${esc(t(`Current: v${localVer}`))}</span>`;
         }
         if ($('updateBannerNotes')) $('updateBannerNotes').textContent = hiText;
-        if ($('updateBannerLink')) $('updateBannerLink').href = d.repo_url || d.release_url || '#';
+        if ($('updateBannerLink')) $('updateBannerLink').href = d.release_url || d.repo_url || '#';
         if ($('updateBanner')) $('updateBanner').style.display = '';
       }
     } else {

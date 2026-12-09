@@ -105,7 +105,7 @@ class LocalIsolationTests(unittest.TestCase):
                     self.assertTrue(data["has_update"])
                     self.assertFalse(data["up_to_date"])
                     self.assertEqual(data["remote_version"], "1.8.0")
-                    self.assertEqual(data["release_url"], "https://github.com/Nam13999927/museapi/releases")
+                    self.assertEqual(data["release_url"], "https://github.com/Nam13999927/museapi/releases/latest")
                     self.assertEqual(mock_get.call_args[0][0], "https://raw.githubusercontent.com/Nam13999927/museapi/main/version.json")
                     req_hdrs = mock_get.call_args[1].get("headers", {})
                     self.assertNotIn("Authorization", req_hdrs)

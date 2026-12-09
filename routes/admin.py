@@ -897,7 +897,7 @@ def create_router(rt) -> tuple[APIRouter, dict]:
             "local_only": False,
             "repo": repo,
             "repo_url": f"https://github.com/{repo}",
-            "release_url": f"https://github.com/{repo}/releases",
+            "release_url": f"https://github.com/{repo}/releases/latest",
             "repo_ref": branch,
             "branch": branch,
             "has_git": os.path.isdir(os.path.join(rt.BASE_DIR, ".git")),
