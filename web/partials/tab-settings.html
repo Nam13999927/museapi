@@ -1,0 +1,81 @@
+  <!-- ==================== Settings ==================== -->
+  <section class="tab" id="tab-settings">
+    <div class="page-head">
+      <div class="page-head-ic" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </div>
+      <div>
+        <h1>Settings</h1>
+        <p class="page-sub">Configure API endpoint, access key, and generation queue timeouts.</p>
+      </div>
+    </div>
+
+    <div class="settings-grid">
+      <div class="card card-accent">
+        <h3>
+          <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          Connection info <span class="tag">Fill these two values into your project</span>
+        </h3>
+        <div class="hint">Put the two values below into your project to start calling the API. BASE URL is the API address prefix.</div>
+        <div class="field-stack">
+          <div>
+            <label>BASE URL (API address)</label>
+            <div class="copyline">
+              <input type="text" id="inBase" readonly>
+              <button class="ghost mini" onclick="copyEl('inBase')">Copy</button>
+            </div>
+          </div>
+          <div>
+            <label>API Key (access key)</label>
+            <div class="copyline">
+              <input type="text" id="inKey" readonly>
+              <button class="ghost mini" onclick="toggleKey()" id="keyEye">Show</button>
+              <button class="ghost mini" onclick="copyKey()">Copy</button>
+              <button class="danger mini" onclick="rotateKey()">Regenerate</button>
+            </div>
+          </div>
+        </div>
+        <div class="hint" style="margin:14px 0 0" data-i18n="model-names-hint">
+          Model names: <code>muse-spark</code> (chat/code), <code>muse-image</code> (images), <code>muse-video</code> (videos).
+          See the "Integration Docs" tab for full examples.
+        </div>
+      </div>
+
+      <div class="card" id="versionPanel">
+        <h3>
+          <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>
+          Version &amp; updates
+        </h3>
+        <div class="hint" style="margin-bottom:10px">Read-only update check against the public GitHub repository. Zero cookies, emails, or API keys are ever sent.</div>
+        <div class="field-stack">
+          <div class="hint" style="margin:0">Current version: <code id="verCurrent">—</code> · <span id="verStatus">Checking…</span></div>
+          <div class="hint" id="verHighlights" style="margin:0"></div>
+          <div class="step-btns">
+            <button type="button" class="secondary" id="verCheckBtn" onclick="checkUpdates(true)">Check for updates</button>
+            <a class="btnlike" id="verRepoLink" href="#" target="_blank" rel="noopener noreferrer" style="display:none">Open GitHub</a>
+            <button type="button" class="ghost" onclick="showQuickStart()">Show Quick Start guide</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" id="generationQueuePanel">
+        <h3>
+          <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
+          Queue and generation timeouts
+        </h3>
+        <div class="hint">Queue time does not consume the generation budget. Execution starts after acquiring a slot and account; retry account waits are excluded too.</div>
+        <form id="generationQueueForm" onsubmit="event.preventDefault();saveGenerationQueue()">
+          <div class="field-stack">
+            <div>
+              <label for="generationQueueTimeout">Separate queue timeout (seconds; 0 = unlimited)</label>
+              <input id="generationQueueTimeout" type="number" min="0" max="86400" required value="3600">
+            </div>
+            <div class="hint" id="generationQueueSummary" style="margin:0"></div>
+            <div>
+              <button id="generationQueueSave" type="submit">Save queue settings</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  </section>

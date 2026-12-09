@@ -1,0 +1,146 @@
+  <!-- ==================== Account Pool ==================== -->
+  <section class="tab active" id="tab-pool">
+    <div class="page-head">
+      <div class="page-head-ic" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+      </div>
+      <div>
+        <h1>Account Pool</h1>
+        <p class="page-sub">Manage Muse accounts, cookies, quotas, and health status.</p>
+      </div>
+    </div>
+
+    <div class="warnbar" id="expWarn" style="display:none">
+      <span id="expWarnText"></span>
+      <button class="ghost mini" onclick="goTab('cookie')">Log in again</button>
+    </div>
+
+    <div class="card card-accent qs-card" id="qsCard">
+      <div class="card-bar">
+        <div class="card-bar-left">
+          <h3 style="margin:0">
+            <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            Quick Start <span class="tag">3 steps for coding tools</span>
+          </h3>
+        </div>
+        <div class="card-bar-right">
+          <button class="ghost mini" type="button" onclick="dismissQuickStart()">Hide guide</button>
+        </div>
+      </div>
+      <div class="qs-grid">
+        <div class="qs-step">
+          <div class="qs-step-head"><span class="stepno">1</span><b>Copy Base URL &amp; API Key</b></div>
+          <div class="hint" style="margin:6px 0 8px">Local key stored only on this computer — not your Muse or Gmail password.</div>
+          <div class="copyline" style="margin-bottom:6px">
+            <input type="text" id="qsBase" readonly aria-label="BASE URL">
+            <button class="ghost mini" type="button" onclick="copyEl('qsBase')">Copy</button>
+          </div>
+          <div class="copyline">
+            <input type="text" id="qsKey" readonly aria-label="API Key">
+            <button class="ghost mini" type="button" onclick="toggleQsKey()" id="qsKeyEye">Show</button>
+            <button class="ghost mini" type="button" onclick="copyQsKey()">Copy</button>
+          </div>
+        </div>
+        <div class="qs-step">
+          <div class="qs-step-head"><span class="stepno">2</span><b>Connect a Muse account</b></div>
+          <div class="hint" style="margin:6px 0 10px">Safest option: log in via Chrome or Extension (no Gmail password needed). Or add Gmail Auto-OTP for automatic renewal.</div>
+          <div class="step-btns">
+            <button class="secondary mini" type="button" onclick="goTab('cookie')">Get Cookies</button>
+            <button class="ghost mini" type="button" onclick="openNewGmailAuth()">+ Gmail Auto-OTP</button>
+          </div>
+        </div>
+        <div class="qs-step">
+          <div class="qs-step-head"><span class="stepno">3</span><b>Paste into your coding tool</b></div>
+          <div class="hint" style="margin:6px 0 10px">Ready-to-copy configs for Claude Code, Codex CLI, Cline / Roo Code (VS Code &amp; Cursor), and OpenCode.</div>
+          <div class="step-btns">
+            <button class="primary-lg mini" type="button" onclick="goTab('docs')">Open coding tool configs</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="stats">
+      <div class="stat b">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">Total accounts</div><div class="v" id="sTotal">0</div></div>
+      </div>
+      <div class="stat g">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">Available</div><div class="v" id="sOk">0</div></div>
+      </div>
+      <div class="stat r">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">Error</div><div class="v" id="sBad">0</div></div>
+      </div>
+      <div class="stat y">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">Disabled</div><div class="v" id="sDis">0</div></div>
+      </div>
+      <div class="stat p">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">Media files</div><div class="v" id="sMedia">0</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+        Add accounts <span class="tag">Batch supported</span>
+      </h3>
+      <div class="hint" data-i18n="add-account-hint">
+        Copy the <b>muse.ai</b> cookie string from your browser and paste it here. Required cookies:
+        <code>hatch_sess</code>. <code>hatch_vml</code> is an optional workspace token and does not block import.
+        For batch import, put one account per line in the format <code>label | cookie string</code> (label is optional).
+      </div>
+      <div class="add-acc-grid">
+        <div class="add-acc-cookie">
+          <label>Cookie string</label>
+          <textarea id="newCookie" rows="3" placeholder="hatch_sess=...; hatch_vml=...&#10;or in batch:&#10;acc-01 | hatch_sess=...; hatch_vml=...&#10;acc-02 | hatch_sess=...; hatch_vml=..."></textarea>
+        </div>
+        <div class="add-acc-side">
+          <div>
+            <label>Account label (single import)</label>
+            <input type="text" id="newLabel" placeholder="e.g. muse-main">
+          </div>
+          <div class="add-acc-actions">
+            <button class="primary-lg" onclick="addAccount(false)">Import accounts</button>
+            <button class="secondary" type="button" onclick="openNewGmailAuth()">+ Add Gmail Auto-Login Account</button>
+            <button class="ghost" onclick="document.getElementById('newCookie').value='';">Clear</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-bar">
+        <div class="card-bar-left">
+          <h3 style="margin:0">
+            <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            Accounts <span class="tag" id="poolCount">0</span>
+          </h3>
+          <span class="badge ok" id="keepaliveBadge" style="font-size:11px">● Auto keep-alive rotation on (15m)</span>
+        </div>
+        <div class="card-bar-right">
+          <button class="secondary" id="btnKeepaliveAll" onclick="keepaliveAll()" style="font-size:12px;padding:6px 14px">⚡ Keep all accounts alive now</button>
+        </div>
+      </div>
+      <div class="hint" data-i18n="keepalive-hint">The system runs <b>a silent background keep-alive every 15 minutes</b> and <b>fair multi-account rotation (LRU)</b>. "Test" actually opens muse.ai to verify the session.</div>
+      <div class="tblwrap"><table>
+        <thead><tr>
+          <th>Label</th><th>Account ID</th><th>Status</th><th>Expires</th><th>Quota</th><th data-i18n="col-enabled">Enabled</th><th>Cookie</th>
+          <th>Last used</th><th>Notes</th><th>Actions</th>
+        </tr></thead>
+        <tbody id="poolBody"><tr><td colspan="10" class="empty">Loading…</td></tr></tbody>
+      </table></div>
+    </div>
+  </section>

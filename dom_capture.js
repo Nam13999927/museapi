@@ -1,0 +1,136 @@
+(() => {
+  if (!window.__bridgeObserverInstalled && document.body) {
+    window.__bridgeRevision = (window.__bridgeRevision || 0) + 1;
+    try {
+      const obs = new MutationObserver(() => {
+        window.__bridgeRevision = (window.__bridgeRevision || 0) + 1;
+      });
+      obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+      window.__bridgeObserverInstalled = true;
+    } catch {}
+  }
+
+  const isVis = el => {
+    if (!el || el.hidden) return false;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 || r.height > 0;
+  };
+
+  const now = Date.now();
+  let scrollEl = window.__bridgeScrollEl;
+  if (!scrollEl || !scrollEl.isConnected || scrollEl.scrollHeight <= scrollEl.clientHeight + 60) {
+    scrollEl = null;
+    if (!window.__bridgeScrollCheckedAt || now - window.__bridgeScrollCheckedAt >= 1000) {
+      window.__bridgeScrollCheckedAt = now;
+      const preferred = document.querySelector('main [class*="scroll"], [class*="hatch-chat-scroll"], [class*="chat-scroll"]');
+      if (preferred && preferred.scrollHeight > preferred.clientHeight + 60) {
+        scrollEl = preferred;
+      } else {
+        const candidates = [...document.querySelectorAll('div, main, section')].filter(el => {
+          if (el.scrollHeight <= el.clientHeight + 60) return false;
+          const oy = getComputedStyle(el).overflowY;
+          return oy === 'auto' || oy === 'scroll';
+        });
+        candidates.sort((a, b) => b.scrollHeight - a.scrollHeight);
+        scrollEl = candidates[0] || null;
+      }
+      window.__bridgeScrollEl = scrollEl;
+    }
+  }
+  if (scrollEl && scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight > 40) {
+    scrollEl.scrollTop = scrollEl.scrollHeight;
+  }
+
+  const scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
+  let bs = [...scope.querySelectorAll('[data-message-role="assistant"] [data-hatch-assistant-message-body]')];
+  if (!bs.length) {
+    bs = [...scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')].filter(
+      b => /hatch-agent-bubble-bg/.test(b.className || '')
+    );
+  }
+  const nonEmpty = bs.filter(b => (b.innerText || '').trim().length > 0);
+  const last = nonEmpty.length ? nonEmpty[nonEmpty.length - 1] : null;
+
+  let ubs = [...scope.querySelectorAll('[data-message-role="user"]')];
+  if (!ubs.length) {
+    ubs = [...scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')].filter(
+      b => !/hatch-agent-bubble-bg/.test(b.className || '')
+    );
+  }
+  const nonEmptyUsers = ubs.filter(b => (b.innerText || '').trim().length > 0);
+  const lastUser = nonEmptyUsers.length ? nonEmptyUsers[nonEmptyUsers.length - 1] : null;
+  const userWrapper = lastUser ? (lastUser.closest('[data-message-id]') || lastUser.closest('[data-message-role="user"]')) : null;
+  const userMsgId = userWrapper ? (userWrapper.getAttribute('data-message-id') || '') : '';
+  const userTxtRaw = lastUser ? (lastUser.innerText || '').trim() : '';
+  const userSig = userTxtRaw
+    ? `${userTxtRaw.length}:${userTxtRaw.slice(0, 80)}:${userTxtRaw.slice(-80)}`
+    : '';
+  const afterLastUser = !last
+    ? false
+    : !lastUser
+      ? true
+      : Boolean(lastUser.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+  const nodeToMd = node => {
+    if (node.nodeType === 3) return node.nodeValue || '';
+    if (node.nodeType !== 1) return '';
+    const tag = node.tagName.toLowerCase();
+    if (tag === 'button' || tag === 'svg') return '';
+    if (tag === 'br') return '\n';
+    if (tag === 'pre') {
+      const codeEl = node.querySelector('code');
+      if (codeEl) {
+        const langM = (codeEl.className || '').match(/language-([A-Za-z0-9_+-]+)/);
+        const lang = langM ? langM[1] : '';
+        return '\n```' + lang + '\n' + (codeEl.textContent || '').replace(/\n$/, '') + '\n```\n';
+      }
+      return '\n```\n' + (node.textContent || '').trim() + '\n```\n';
+    }
+    const inner = [...node.childNodes].map(nodeToMd).join('');
+    if (tag === 'code') return '`' + inner + '`';
+    if (tag === 'strong' || tag === 'b') return '**' + inner + '**';
+    if (tag === 'li') return '- ' + inner.trim() + '\n';
+    if (/^h[1-6]$/.test(tag)) return '### ' + inner.trim() + '\n\n';
+    if (tag === 'p' || tag === 'ul' || tag === 'ol') return inner.trim() + '\n\n';
+    if (tag === 'div') return inner.endsWith('\n') ? inner : inner + '\n';
+    return inner;
+  };
+
+  const txt = last ? (last.innerText || '').trim() : '';
+  const md = last ? nodeToMd(last).replace(/\n{3,}/g, '\n\n').trim() : '';
+  const wrapper = last ? (last.closest('[data-message-id]') || last.closest('[data-message-role="assistant"]')) : null;
+  const msgId = wrapper ? (wrapper.getAttribute('data-message-id') || '') : '';
+
+  const stop = !!(
+    document.querySelector('[data-testid="hatch-composer-stop-button"]') ||
+    document.querySelector('button[aria-label*="Stop" i]') ||
+    document.querySelector('button[aria-label*="停止"]')
+  );
+
+  let pageIssue = '';
+  for (const el of document.querySelectorAll('span, div, p, button')) {
+    if (el.children.length > 0 || !isVis(el)) continue;
+    if (el.closest('pre, code, textarea, [data-hatch-assistant-message-body], [data-message-role="assistant"], [data-message-role="user"]')) continue;
+    const t = (el.textContent || '').trim();
+    if (!t || t.length > 60) continue;
+    if (/^still sending\b/i.test(t)) { pageIssue = 'still_sending'; break; }
+    if (t.length <= 40 && /^connecting\.{0,3}$/i.test(t)) { pageIssue = 'connecting'; break; }
+  }
+
+  return JSON.stringify({
+    cnt: nonEmpty.length,
+    total: bs.length,
+    userCnt: nonEmptyUsers.length,
+    userMsgId,
+    userSig,
+    afterLastUser,
+    txt,
+    md: md || txt,
+    msgId,
+    stop,
+    pageIssue,
+    revision: window.__bridgeRevision || 0,
+  });
+})()

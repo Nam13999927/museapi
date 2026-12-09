@@ -1,0 +1,168 @@
+  <!-- ==================== Integration Docs ==================== -->
+  <section class="tab" id="tab-docs">
+    <div class="card card-accent doc">
+      <h3>Coding tools quick setup <span class="tag">Copy &amp; paste</span></h3>
+      <div class="hint" data-i18n="coding-tools-intro">
+        Select your coding tool below. Your active <code>BASE URL</code> is filled in automatically; toggle the checkbox if you want your real <code>API Key</code> inserted into the snippet before copying.
+      </div>
+      <div class="subtabs-bar" style="border-radius:10px;border:1px solid var(--line);margin-bottom:12px">
+        <div class="subtabs" role="tablist" aria-label="Coding tools">
+          <button type="button" class="subtab active" data-tool="claude" onclick="setToolTab('claude')">Claude Code</button>
+          <button type="button" class="subtab" data-tool="codex" onclick="setToolTab('codex')">OpenAI Codex CLI</button>
+          <button type="button" class="subtab" data-tool="cline" onclick="setToolTab('cline')">Cline / Roo Code (VS Code &amp; Cursor)</button>
+          <button type="button" class="subtab" data-tool="opencode" onclick="setToolTab('opencode')">OpenCode / Aider</button>
+        </div>
+        <label class="tool-key-toggle">
+          <input type="checkbox" id="toolShowRealKey" onchange="renderToolConfig()" style="width:auto">
+          <span>Include real API Key</span>
+        </label>
+      </div>
+      <div id="toolNote" class="hint" style="margin:0 0 10px"></div>
+      <pre class="code" id="toolSnippetBox"><span class="cp" onclick="copyToolSnippet()">Copy</span><span id="toolSnippet">Loading…</span></pre>
+    </div>
+
+    <div class="card doc">
+      <h3>Integration guide</h3>
+      <div class="hint" data-i18n="docs-intro">
+        The API follows the OpenAI style; downstream projects only need to change <code>base_url</code> and <code>api_key</code>.
+        <br>BASE URL: <code id="dBase">—</code>
+      </div>
+
+      <h4>1. Available models</h4>
+      <div class="tblwrap"><table>
+        <thead><tr><th>Model ID</th><th>Use</th><th>Endpoint</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">muse-spark</td><td>Text / code chat (streaming supported)</td><td class="mono">POST /v1/chat/completions<br>POST /v1/responses</td></tr>
+          <tr><td class="mono">muse-image</td><td>Text-to-image / image editing</td><td class="mono">POST /v1/images/generations</td></tr>
+          <tr><td class="mono">muse-video</td><td>Text-to-video / image-to-video</td><td class="mono">POST /v1/videos → GET /v1/videos/{id}</td></tr>
+        </tbody>
+      </table></div>
+      <div class="hint" style="margin-top:6px" data-i18n="models-hint">
+        These three are the real capabilities of the Muse family: <b>Muse Spark</b> (language / code), <b>Muse Image</b> (images),
+        <b>Muse Video</b> (videos). The muse.ai web app is an auto-routing agent with no model picker in the UI,
+        so the <code>model</code> field is only for downstream compatibility: common names like <code>gpt-4o</code>,
+        <code>claude-sonnet-4</code> and <code>dall-e-3</code> are mapped to the matching capability automatically.
+      </div>
+
+      <h4>2. Chat / coding</h4>
+      <pre class="code"><span class="cp" onclick="cp(this)">Copy</span><span class="c"># Non-streaming</span>
+curl -X POST <span class="s">"BASE/v1/chat/completions"</span> \
+  -H <span class="s">"Authorization: Bearer $MUSE2API_KEY"</span> \
+  -H <span class="s">"Content-Type: application/json"</span> \
+  -d <span class="s">'{"model":"muse-spark","messages":[{"role":"user","content":"Write a quicksort in Python"}]}'</span>
+
+<span class="c"># Streaming: add "stream":true to get standard SSE (data: {...} / data: [DONE])</span></pre>
+
+      <h4>3. Image generation (curl)</h4>
+      <pre class="code"><span class="cp" onclick="cp(this)">Copy</span>curl -X POST <span class="s">"BASE/v1/images/generations"</span> \
+  -H <span class="s">"Authorization: Bearer $MUSE2API_KEY"</span> \
+  -H <span class="s">"Content-Type: application/json"</span> \
+  -d <span class="s">'{"prompt":"A Shiba Inu wearing a space helmet","size":"1:1","response_format":"url"}'</span>
+
+<span class="c"># Response</span>
+{<span class="k">"created"</span>:1790148495,<span class="k">"data"</span>:[{
+  <span class="k">"revised_prompt"</span>:<span class="s">"A Shiba Inu wearing a space helmet"</span>,
+  <span class="k">"url"</span>:<span class="s">"http://your-server:18610/v1/media/xxxx.webp"</span>,
+  <span class="k">"kind"</span>:<span class="s">"image"</span>,<span class="k">"bytes"</span>:23860}]}
+
+<span class="c"># url is a full absolute address that downstream apps can render / download directly; /v1/media/* needs no auth.</span>
+<span class="c"># For base64, pass "response_format":"b64_json".</span></pre>
+
+      <h4>4. Video generation (curl, async)</h4>
+      <pre class="code"><span class="cp" onclick="cp(this)">Copy</span><span class="c"># ① Create the task</span>
+curl -X POST <span class="s">"BASE/v1/videos"</span> \
+  -H <span class="s">"Authorization: Bearer $MUSE2API_KEY"</span> \
+  -H <span class="s">"Content-Type: application/json"</span> \
+  -d <span class="s">'{"prompt":"A kitten walking on the grass","duration":5,"size":"16:9"}'</span>
+<span class="c"># → {"id":"task_xxx","status":"queued"}</span>
+
+<span class="c"># ② Poll for the result</span>
+curl <span class="s">"BASE/v1/videos/task_xxx"</span> -H <span class="s">"Authorization: Bearer $MUSE2API_KEY"</span>
+<span class="c"># → {"status":"succeeded","result":{"url":"/v1/media/xxx.mp4"}}</span></pre>
+
+      <h4>5. Python (openai SDK compatible)</h4>
+      <pre class="code"><span class="cp" onclick="cp(this)">Copy</span><span class="k">from</span> openai <span class="k">import</span> OpenAI
+<span class="k">import</span> time
+
+client = OpenAI(base_url=<span class="s">"BASE/v1"</span>, api_key=<span class="s">"m2a_..."</span>)
+
+<span class="c"># Image generation</span>
+r = client.images.generate(model=<span class="s">"muse-image"</span>, prompt=<span class="s">"A Shiba Inu wearing a space helmet"</span>)
+<span class="k">print</span>(r.data[<span class="s">0</span>].url)
+
+<span class="c"># Video generation (uses the native endpoint because it is asynchronous)</span>
+<span class="k">import</span> requests
+t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s">"prompt"</span>:<span class="s">"A kitten walking"</span>,<span class="s">"duration"</span>:<span class="s">5</span>},
+                  headers={<span class="s">"Authorization"</span>:<span class="s">"Bearer m2a_..."</span>}).json()
+<span class="k">while</span> <span class="k">True</span>:
+    s = requests.get(<span class="s">f"BASE/v1/videos/{t['id']}"</span>,
+                     headers={<span class="s">"Authorization"</span>:<span class="s">"Bearer m2a_..."</span>}).json()
+    <span class="k">if</span> s[<span class="s">"status"</span>] <span class="k">in</span> (<span class="s">"succeeded"</span>,<span class="s">"failed"</span>): <span class="k">break</span>
+    time.sleep(<span class="s">5</span>)
+<span class="k">print</span>(s)</pre>
+
+      <h4>6. Admin API</h4>
+      <div class="tblwrap"><table>
+        <thead><tr><th>Method</th><th>Path</th><th>Description</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">GET</td><td class="mono">/admin/status</td><td>Service overview + Account Pool + recent tasks</td></tr>
+          <tr><td class="mono">GET</td><td class="mono">/admin/accounts</td><td>Account list</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/accounts</td><td>Add accounts (single / batch text)</td></tr>
+          <tr><td class="mono">PATCH</td><td class="mono">/admin/accounts/{id}</td><td>Rename / enable or disable</td></tr>
+          <tr><td class="mono">DELETE</td><td class="mono">/admin/accounts/{id}</td><td>Delete account</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/test</td><td>Verify the session for real (also refreshes quota)</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/quota</td><td>Read this account's remaining quota live</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/cookies</td><td>Update this account's cookies</td></tr>
+          <tr><td class="mono">GET</td><td class="mono">/admin/tasks</td><td>Tasks</td></tr>
+          <tr><td class="mono">GET</td><td class="mono">/admin/media</td><td>Media library list</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/media/delete</td><td>Delete media files in batch</td></tr>
+        </tbody>
+      </table></div>
+
+      <h4>7. Authentication</h4>
+      <div class="hint" style="margin:0" data-i18n="auth-hint">
+        Except for <code>/healthz</code>, <code>/readyz</code> and <code>/v1/media/*</code>, all endpoints require
+        <code>Authorization: Bearer &lt;API Key&gt;</code>. The API Key is configured in
+        <code>MUSE2API_KEY</code> in the local <code>.env</code> file.
+      </div>
+
+      <h4>8. Connecting clients / agents</h4>
+      <div class="hint">
+        Any client that supports a "custom OpenAI-compatible endpoint" works with just three values:
+      </div>
+      <div class="tblwrap" style="margin-top:8px"><table>
+        <thead><tr><th>Setting</th><th>Value</th></tr></thead>
+        <tbody>
+          <tr><td>Base URL / API address</td><td class="mono">http://&lt;your-server-IP-or-domain&gt;:18610/v1</td></tr>
+          <tr><td>API Key</td><td class="mono">m2a_... (the one under "Connection info" in Settings)</td></tr>
+          <tr><td>Model name</td><td class="mono">muse-spark</td></tr>
+        </tbody>
+      </table></div>
+
+      <div class="hint" style="margin-top:14px" data-i18n="model-alias-hint">
+        <b>Any model name works</b>: common names (<code>gpt-4o</code>, <code>gpt-5</code>,
+        <code>claude-sonnet-4</code>, <code>deepseek-chat</code>, <code>gemini-2.5-pro</code>, etc.)
+        are mapped to the matching capability automatically; unknown names are passed through unchanged. muse.ai routes automatically anyway,
+        so the result is the same.
+      </div>
+
+      <h4 style="margin-top:18px">Compatibility by client type</h4>
+      <div class="tblwrap"><table>
+        <thead><tr><th>Client type</th><th>Requires</th><th>Status</th></tr></thead>
+        <tbody>
+          <tr><td>Chat clients (desktop, Web UI, browser extensions)</td><td class="mono">POST /v1/chat/completions</td><td><span class="badge ok">✅ Works</span></td></tr>
+          <tr><td>Streaming output (typewriter effect)</td><td class="mono">stream:true (standard SSE)</td><td><span class="badge ok">✅ Works</span></td></tr>
+          <tr><td>Code completion / inline completion plugins</td><td class="mono">POST /v1/chat/completions</td><td><span class="badge ok">✅ Works</span></td></tr>
+          <tr><td>Translation / summarization / explanation tools</td><td class="mono">POST /v1/chat/completions</td><td><span class="badge ok">✅ Works</span></td></tr>
+          <tr><td>Image generation clients</td><td class="mono">POST /v1/images/generations</td><td><span class="badge ok">✅ Works</span></td></tr>
+          <tr><td>Video generation clients</td><td class="mono">POST /v1/videos (async polling)</td><td><span class="badge ok">✅ Works</span></td></tr>
+          <tr><td>Autonomous agent modes with tool calling (Codex / OpenCode / Claude Code)</td><td class="mono">/v1/responses · /v1/messages · tool_calls</td><td><span class="badge ok">✅ Supported</span></td></tr>
+        </tbody>
+      </table></div>
+
+      <div class="hint" style="margin-top:8px" data-i18n="tool-calls-hint">
+        <b>Local tool-calling bridge:</b><br>
+        <code>/v1/responses</code> (including Codex <code>additional_tools</code> &amp; <code>namespace</code>), <code>/v1/chat/completions</code>, and <code>/v1/messages</code> translate client tool schemas into structured local tool-call envelopes and stream native tool-call events back to the client.
+      </div>
+    </div>
+  </section>
