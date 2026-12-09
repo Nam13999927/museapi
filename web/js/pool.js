@@ -59,6 +59,7 @@ function expiryBadge(a){
 
 /* ================= Account Pool ================= */
 let accounts = [];
+let _lastPoolSnap = '';
 const _autoLoginBusy = new Set();
 const _busyTest = new Set();
 const _busyKeepalive = new Set();
@@ -119,6 +120,12 @@ async function loadPool(isBackground = false){
       return;
     }
 
+    const snap = JSON.stringify([accounts, [..._autoLoginBusy], [..._busyTest], [..._busyKeepalive], [..._busyQuota]]);
+    if (isBackground && snap === _lastPoolSnap) {
+      return;
+    }
+    _lastPoolSnap = snap;
+
     if (!accounts.length){
       $('poolBody').innerHTML = '<tr><td colspan="10" class="empty">No accounts yet. Go to the "Get Cookies" tab and import one in three steps</td></tr>';
       return;
@@ -138,8 +145,8 @@ async function loadPool(isBackground = false){
         ? `<button class="ghost mini act-btn" ${autoBusy ? 'disabled' : ''} data-act="auto-login" data-aid="${esc(a.id)}" title="Auto-login via local Gmail IMAP OTP"><span>${autoBusy ? 'Logging in…' : 'Auto-login'}</span></button>`
         : '';
       return `<tr>
-        <td><b>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(a.proxy?.server || 'Default network')}">${esc(a.proxy?.server || 'Default network')}</div>${proxyStatus(a)}${authBadge(a)}</td>
-        <td class="mono">${esc(a.id)}</td>
+        <td><b data-no-i18n>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(a.proxy?.server || 'Default network')}">${esc(a.proxy?.server || 'Default network')}</div>${proxyStatus(a)}${authBadge(a)}</td>
+        <td class="mono" data-no-i18n>${esc(a.id)}</td>
         <td>${badge}${miss}</td>
         <td>${expiryBadge(a)}</td>
         <td>${quotaBadge(a)}</td>

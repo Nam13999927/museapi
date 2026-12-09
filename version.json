@@ -1,16 +1,16 @@
 {
-  "version": "1.7.0",
+  "version": "1.7.1",
   "updated_at": "2026-12-09",
   "repo": "Nam13999927/museapi",
   "branch": "main",
   "highlights_vi": [
-    "Hỗ trợ cài đặt 1 chạm đa nền tảng: Windows, macOS và Linux/WSL2.",
-    "Tự đăng nhập trang quản trị cục bộ + thẻ Bắt đầu nhanh & cấu hình copy-paste cho Claude Code, Codex, Cline/Roo Code, OpenCode.",
-    "Thông báo khi có phiên bản mới (chỉ đọc, không gửi dữ liệu cá nhân) & chốt chặn chống lộ Gmail khi đẩy GitHub."
+    "Bảo mật & ổn định: chuyển tự đăng nhập sang #key= (không ghi vào log), gắn xác thực cho kiểm tra bản mới, vá treo stream khi ngắt kết nối.",
+    "Đa nền tảng: nhận Edge 64-bit & Brave trên Windows, bỏ qua proxy hệ thống với localhost, sửa đọc UTF-8 BOM và script WSL/Linux.",
+    "Tăng tốc: gộp Network.setCookies thành 1 lệnh CDP, bỏ wake thừa khi VM đã chạy, giảm reflow DOM và ghi file JSON theo khóa tách biệt."
   ],
   "highlights_en": [
-    "One-click cross-platform installers for Windows, macOS, and Linux/WSL2.",
-    "Auto-authenticated local Admin UI + Quick Start guide and copy-paste configs for Claude Code, Codex, Cline/Roo Code, and OpenCode.",
-    "Read-only new-version notifications in Web Admin and automated anti-leak guard for public GitHub backups."
+    "Security & reliability: switch auto-login to #key= (never logged), require auth on update check, fix stream disconnect deadlock.",
+    "Cross-platform: detect 64-bit Edge & Brave on Windows, bypass system proxies on localhost, fix UTF-8 BOM & WSL/Linux scripts.",
+    "Performance: bulk Network.setCookies in 1 CDP call, skip redundant VM wake when RUNNING, reduce DOM reflow and split store locks."
   ]
 }

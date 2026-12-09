@@ -80,4 +80,6 @@ class CDP:
 
 
 def http_json(url: str, timeout: float = 5.0):
-    return requests.get(url, timeout=timeout).json()
+    sess = requests.Session()
+    sess.trust_env = False
+    return sess.get(url, timeout=timeout).json()

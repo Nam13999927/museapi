@@ -34,12 +34,15 @@ class WindowsConfigTests(unittest.TestCase):
         if os.name == "nt":
             self.assertNotEqual(cfg_mod.CFG.extra_path, "/snap/bin")
 
-    def test_detect_chromium_includes_macos_browsers(self):
-        hit = "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
-        with patch.dict(os.environ, {"MUSE2API_CHROMIUM": ""}, clear=False):
-            with patch.object(cfg_mod.os.path, "isfile", side_effect=lambda p: p == hit):
-                with patch.object(cfg_mod.shutil, "which", return_value=None):
-                    self.assertEqual(cfg_mod._detect_chromium(), hit)
+    def test_detect_chromium_includes_macos_and_win64_edge_browsers(self):
+        for hit in (
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ):
+            with patch.dict(os.environ, {"MUSE2API_CHROMIUM": ""}, clear=False):
+                with patch.object(cfg_mod.os.path, "isfile", side_effect=lambda p, target=hit: p == target):
+                    with patch.object(cfg_mod.shutil, "which", return_value=None):
+                        self.assertEqual(cfg_mod._detect_chromium(), hit)
 
 
 @unittest.skipUnless(HAS_TRAY_DEPS, "pystray/Pillow not installed in this environment")
@@ -119,7 +122,7 @@ class WinTrayTests(unittest.TestCase):
                 (home / ".env").write_text("MUSE2API_KEY=m2a_test_123456\n", encoding="utf-8")
                 self.assertEqual(tray_mod.read_api_key_from_env(home), "m2a_test_123456")
                 ctrl = tray_mod.MuseServerController(repo_dir=ROOT, muse_home=home, python_exe="python.exe", port=18610)
-                self.assertEqual(ctrl.admin_launch_url(), "http://127.0.0.1:18610/?key=m2a_test_123456")
+                self.assertEqual(ctrl.admin_launch_url(), "http://127.0.0.1:18610/#key=m2a_test_123456")
 
 
 if __name__ == "__main__":

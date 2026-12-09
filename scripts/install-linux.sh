@@ -30,8 +30,8 @@ echo "[2/4] Checking Chromium/Chrome..."
 if command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1 || command -v google-chrome >/dev/null 2>&1 || ls "$HOME/.cache/ms-playwright"/chromium-*/chrome-linux*/chrome >/dev/null 2>&1; then
   echo "  Chromium/Chrome detected."
 else
-  echo "  [!] Warning: No system Chromium/Chrome detected; Playwright Chromium can be installed with:"
-  echo "      $VENV_DIR/bin/python -m playwright install chromium"
+  echo "  [!] Warning: No system Chromium/Chrome detected."
+  echo "      Install Chromium or Chrome (e.g. 'sudo apt install -y chromium' or Google Chrome)."
 fi
 
 echo "[3/4] Creating virtualenv & data directories in $MUSE_HOME..."

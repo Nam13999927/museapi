@@ -1345,7 +1345,7 @@
         </label>
       </div>
       <div id="toolNote" class="hint" style="margin:0 0 10px"></div>
-      <pre class="code" id="toolSnippetBox"><span class="cp" onclick="copyToolSnippet()">Copy</span><span id="toolSnippet">Loading…</span></pre>
+      <pre class="code" id="toolSnippetBox"><span class="cp" onclick="copyToolSnippet()">Copy</span><span id="toolSnippet" data-no-i18n>Loading…</span></pre>
     </div>
 
     <div class="card doc">
@@ -1405,7 +1405,7 @@ curl -X POST <span class="s">"BASE/v1/videos"</span> \
 
 <span class="c"># ② Poll for the result</span>
 curl <span class="s">"BASE/v1/videos/task_xxx"</span> -H <span class="s">"Authorization: Bearer $MUSE2API_KEY"</span>
-<span class="c"># → {"status":"succeeded","result":{"url":"/v1/media/xxx.mp4"}}</span></pre>
+<span class="c"># → {"status":"completed","result":{"url":"/v1/media/xxx.mp4"}}</span></pre>
 
       <h4>5. Python (openai SDK compatible)</h4>
       <pre class="code"><span class="cp" onclick="cp(this)">Copy</span><span class="k">from</span> openai <span class="k">import</span> OpenAI
@@ -1424,7 +1424,7 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
 <span class="k">while</span> <span class="k">True</span>:
     s = requests.get(<span class="s">f"BASE/v1/videos/{t['id']}"</span>,
                      headers={<span class="s">"Authorization"</span>:<span class="s">"Bearer m2a_..."</span>}).json()
-    <span class="k">if</span> s[<span class="s">"status"</span>] <span class="k">in</span> (<span class="s">"succeeded"</span>,<span class="s">"failed"</span>): <span class="k">break</span>
+    <span class="k">if</span> s[<span class="s">"status"</span>] <span class="k">in</span> (<span class="s">"completed"</span>,<span class="s">"succeeded"</span>,<span class="s">"failed"</span>): <span class="k">break</span>
     time.sleep(<span class="s">5</span>)
 <span class="k">print</span>(s)</pre>
 
@@ -2271,7 +2271,13 @@ if (LANG === 'vi') {
   new MutationObserver(muts => {
     for (const m of muts) {
       if (m.type === 'characterData') translateTree(m.target);
-      else if (m.type === 'attributes') translateTree(m.target);
+      else if (m.type === 'attributes') {
+        const el = m.target;
+        if (el && el.nodeType === 1 && !I18N_SKIP.has(el.tagName) && !el.closest('[data-no-i18n]') && m.attributeName) {
+          const v = el.getAttribute(m.attributeName);
+          if (v) { const n = t(v); if (n !== v) el.setAttribute(m.attributeName, n); }
+        }
+      }
       else m.addedNodes.forEach(translateTree);
     }
   }).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: I18N_ATTRS });
@@ -2286,15 +2292,18 @@ const $ = id => document.getElementById(id);
 const KEY_STORE = 'muse2api_key';
 const EXT_NOTICE_DISMISS_STORE = 'muse2api_dismiss_ext_notice_1_0_3';
 const _qs = new URLSearchParams(location.search);
-const _qsKey = (_qs.get('key') || '').trim();
-let KEY = _qsKey || localStorage.getItem(KEY_STORE) || '';
-if (_qsKey) {
-  try { localStorage.setItem(KEY_STORE, _qsKey); } catch(_) {}
-}
-if (_qsKey && history.replaceState) {
-  _qs.delete('key');
-  const _cleanUrl = location.pathname + (_qs.toString() ? '?' + _qs.toString() : '') + location.hash;
-  history.replaceState(null, '', _cleanUrl);
+const _hashQs = new URLSearchParams(location.hash.startsWith('#') ? location.hash.slice(1) : '');
+const _urlKey = (_hashQs.get('key') || _qs.get('key') || '').trim();
+let KEY = _urlKey || localStorage.getItem(KEY_STORE) || '';
+if (_urlKey) {
+  try { localStorage.setItem(KEY_STORE, _urlKey); } catch(_) {}
+  if (history.replaceState) {
+    _qs.delete('key');
+    _hashQs.delete('key');
+    const _newSearch = _qs.toString() ? '?' + _qs.toString() : '';
+    const _newHash = _hashQs.toString() ? '#' + _hashQs.toString() : '';
+    history.replaceState(null, '', location.pathname + _newSearch + _newHash);
+  }
 }
 $('key').value = KEY;
 $('key').addEventListener('keydown', e => { if (e.key === 'Enter') saveKey(); });
@@ -2403,7 +2412,7 @@ function ago(ts){
 }
 function cp(el){
   const txt = el.parentElement.innerText.replace(/^(Copy|Sao chép)\n?/, '');
-  navigator.clipboard.writeText(txt).then(() => toast('Copied', 'ok'));
+  copyText(txt);
 }
 
 /* ================= Tabs ================= */
@@ -2639,6 +2648,7 @@ async function rotateKey(){
     localStorage.setItem(KEY_STORE, KEY);
     $('key').value = KEY;
     keyShown = true; renderKey();
+    fillExtFields($('inBase').value);
     $('cmdText').textContent = buildCmd($('inBase').value);
     toast('New key generated and active immediately; this page has been updated', 'ok');
   }catch(e){ toast('Generation failed: ' + e.message, 'bad'); }
@@ -2705,6 +2715,7 @@ function expiryBadge(a){
 
 /* ================= Account Pool ================= */
 let accounts = [];
+let _lastPoolSnap = '';
 const _autoLoginBusy = new Set();
 const _busyTest = new Set();
 const _busyKeepalive = new Set();
@@ -2765,6 +2776,12 @@ async function loadPool(isBackground = false){
       return;
     }
 
+    const snap = JSON.stringify([accounts, [..._autoLoginBusy], [..._busyTest], [..._busyKeepalive], [..._busyQuota]]);
+    if (isBackground && snap === _lastPoolSnap) {
+      return;
+    }
+    _lastPoolSnap = snap;
+
     if (!accounts.length){
       $('poolBody').innerHTML = '<tr><td colspan="10" class="empty">No accounts yet. Go to the "Get Cookies" tab and import one in three steps</td></tr>';
       return;
@@ -2784,8 +2801,8 @@ async function loadPool(isBackground = false){
         ? `<button class="ghost mini act-btn" ${autoBusy ? 'disabled' : ''} data-act="auto-login" data-aid="${esc(a.id)}" title="Auto-login via local Gmail IMAP OTP"><span>${autoBusy ? 'Logging in…' : 'Auto-login'}</span></button>`
         : '';
       return `<tr>
-        <td><b>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(a.proxy?.server || 'Default network')}">${esc(a.proxy?.server || 'Default network')}</div>${proxyStatus(a)}${authBadge(a)}</td>
-        <td class="mono">${esc(a.id)}</td>
+        <td><b data-no-i18n>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(a.proxy?.server || 'Default network')}">${esc(a.proxy?.server || 'Default network')}</div>${proxyStatus(a)}${authBadge(a)}</td>
+        <td class="mono" data-no-i18n>${esc(a.id)}</td>
         <td>${badge}${miss}</td>
         <td>${expiryBadge(a)}</td>
         <td>${quotaBadge(a)}</td>
@@ -3327,7 +3344,8 @@ function renderTasks(){
     const accountText = accountLabel ? accountLabel + ' (' + item.account + ')' : item.account;
     let out = '—';
     if (item.result && item.result.url){
-      out = `<a class="task-res-link" href="${esc(item.result.url)}" target="_blank">View result ↗</a>${item.result.bytes ? ` <span class="mono">${fmtBytes(item.result.bytes)}</span>` : ''}`;
+      const byteCount = item.result.bytes ?? item.result.size;
+      out = `<a class="task-res-link" href="${esc(item.result.url)}" target="_blank">View result ↗</a>${byteCount ? ` <span class="mono">${fmtBytes(byteCount)}</span>` : ''}`;
     } else if (item.error){
       out = `<span style="color:var(--bad)">${esc(item.error).slice(0,120)}</span>`;
     }
@@ -3335,9 +3353,9 @@ function renderTasks(){
       ? '<span class="badge info">Video</span>'
       : '<span class="badge purple">Image</span>';
     return `<tr>
-      <td class="mono"><b style="color:var(--text)">${esc(item.id)}</b>${item.account ? `<br><small>${esc(accountText)} · #${item.attempt || 1}</small>` : ''}</td>
+      <td class="mono" data-no-i18n><b style="color:var(--text)">${esc(item.id)}</b>${item.account ? `<br><small>${esc(accountText)} · #${item.attempt || 1}</small>` : ''}</td>
       <td>${kindBadge}</td>
-      <td><span class="ellip" title="${esc(item.prompt)}">${esc(item.prompt)}</span></td>
+      <td><span class="ellip" data-no-i18n title="${esc(item.prompt)}">${esc(item.prompt)}</span></td>
       <td><span class="badge ${cls}">${esc(item.status)}</span></td>
       <td class="mono">${taskDuration(item)}</td>
       <td class="mono">${fmtTime(item.created_at)}</td>
@@ -3790,7 +3808,7 @@ async function loadStatus(){
   }
 }
 
-function refreshAll(){ loadStatus(); loadPool(); loadApikey(); }
+function refreshAll(){ loadStatus(); loadPool(); loadApikey(); checkUpdates(false); }
 
 const UPDATE_DISMISS_PREFIX = 'muse2api_dismiss_update_';
 let _lastRemoteVer = '';
@@ -3803,12 +3821,12 @@ function dismissUpdateBanner(){
 }
 
 async function checkUpdates(force = false){
+  if (!KEY) return;
   const btn = $('verCheckBtn');
   if (btn) btn.disabled = true;
   try{
-    const r = await fetch(force ? '/admin/update/check?force=1' : '/admin/update/check');
-    if (!r.ok) return;
-    const d = await r.json();
+    const d = await api(force ? '/admin/update/check?force=1' : '/admin/update/check');
+    if (!d) return;
     const localVer = d.local_version || '—';
     if ($('appVersion')) $('appVersion').textContent = 'v' + localVer;
     if ($('verCurrent')) $('verCurrent').textContent = 'v' + localVer;
@@ -3856,9 +3874,8 @@ async function checkUpdates(force = false){
 }
 
 refreshAll();
-checkUpdates(false);
 setInterval(() => {
-  if (document.hidden) return;
+  if (document.hidden || authOK === false) return;
   loadStatus(); loadPool(true);
   if ($('tab-tasks').classList.contains('active')) loadTasks();
 }, 8000);

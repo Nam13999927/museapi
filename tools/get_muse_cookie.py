@@ -129,8 +129,11 @@ class WS:
         return out
 
     def recv_text(self) -> str:
+        buf = bytearray()
+        assembling = False
         while True:
             h = self._read(2)
+            fin = bool(h[0] & 0x80)
             opcode = h[0] & 0x0F
             masked = h[1] & 0x80
             ln = h[1] & 0x7F
@@ -142,13 +145,21 @@ class WS:
             data = self._read(ln) if ln else b""
             if mk:
                 data = bytes(b ^ mk[i % 4] for i, b in enumerate(data))
-            if opcode == 0x1:
-                return data.decode("utf-8", "replace")
             if opcode == 0x9:                       # ping -> pong
                 self._frame(0xA, data)
-            elif opcode == 0x8:
+                continue
+            if opcode == 0x8:
                 raise ConnectionError("服务端关闭了连接")
-            # 其它（pong / 二进制 / 分片）直接忽略
+            if opcode == 0x1:
+                if fin and not assembling:
+                    return data.decode("utf-8", "replace")
+                buf = bytearray(data)
+                assembling = True
+            elif opcode == 0x0 and assembling:
+                buf.extend(data)
+                if fin:
+                    return bytes(buf).decode("utf-8", "replace")
+            # 其它（pong / 二进制）忽略
 
     def call(self, method: str, params: dict | None = None,
              timeout: float = 20.0) -> dict:
@@ -230,8 +241,15 @@ def find_chrome() -> str | None:
             "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
         ]
     else:
+        import glob
         cands = ["google-chrome", "google-chrome-stable", "chromium",
                  "chromium-browser", "microsoft-edge", "brave-browser"]
+        for pat in (
+            os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome"),
+            os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux/chrome"),
+        ):
+            hits = sorted((p for p in glob.glob(pat) if os.path.isfile(p)), reverse=True)
+            cands.extend(hits)
     seen = set()
     for c in cands:
         if not c or c in seen:
@@ -246,6 +264,11 @@ def find_chrome() -> str | None:
     return None
 
 
+def _direct_urlopen(req_or_url, timeout: float = 10.0):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(req_or_url, timeout=timeout)
+
+
 def wait_cdp(port: int, timeout: float = 30.0) -> str:
     """等 DevTools 端口起来，返回浏览器级 WebSocket 地址。"""
     deadline = time.time() + timeout
@@ -253,7 +276,7 @@ def wait_cdp(port: int, timeout: float = 30.0) -> str:
     last = None
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=2) as r:
+            with _direct_urlopen(url, timeout=2) as r:
                 return json.load(r)["webSocketDebuggerUrl"]
         except Exception as exc:                       # noqa: BLE001
             last = exc
@@ -299,7 +322,12 @@ def upload(base: str, key: str, label: str, cookies: dict[str, dict]) -> dict:
                  "Content-Type": "application/json"},
         method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        parsed = urllib.parse.urlparse(base)
+        if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+            ctx_open = _direct_urlopen(req, timeout=30)
+        else:
+            ctx_open = urllib.request.urlopen(req, timeout=30)
+        with ctx_open as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace")[:300]

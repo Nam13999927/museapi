@@ -106,7 +106,8 @@ function renderTasks(){
     const accountText = accountLabel ? accountLabel + ' (' + item.account + ')' : item.account;
     let out = '—';
     if (item.result && item.result.url){
-      out = `<a class="task-res-link" href="${esc(item.result.url)}" target="_blank">View result ↗</a>${item.result.bytes ? ` <span class="mono">${fmtBytes(item.result.bytes)}</span>` : ''}`;
+      const byteCount = item.result.bytes ?? item.result.size;
+      out = `<a class="task-res-link" href="${esc(item.result.url)}" target="_blank">View result ↗</a>${byteCount ? ` <span class="mono">${fmtBytes(byteCount)}</span>` : ''}`;
     } else if (item.error){
       out = `<span style="color:var(--bad)">${esc(item.error).slice(0,120)}</span>`;
     }
@@ -114,9 +115,9 @@ function renderTasks(){
       ? '<span class="badge info">Video</span>'
       : '<span class="badge purple">Image</span>';
     return `<tr>
-      <td class="mono"><b style="color:var(--text)">${esc(item.id)}</b>${item.account ? `<br><small>${esc(accountText)} · #${item.attempt || 1}</small>` : ''}</td>
+      <td class="mono" data-no-i18n><b style="color:var(--text)">${esc(item.id)}</b>${item.account ? `<br><small>${esc(accountText)} · #${item.attempt || 1}</small>` : ''}</td>
       <td>${kindBadge}</td>
-      <td><span class="ellip" title="${esc(item.prompt)}">${esc(item.prompt)}</span></td>
+      <td><span class="ellip" data-no-i18n title="${esc(item.prompt)}">${esc(item.prompt)}</span></td>
       <td><span class="badge ${cls}">${esc(item.status)}</span></td>
       <td class="mono">${taskDuration(item)}</td>
       <td class="mono">${fmtTime(item.created_at)}</td>

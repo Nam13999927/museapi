@@ -52,7 +52,7 @@ def want_usage(stream_options: Any) -> bool:
     return False
 
 
-def pace_text(text: str, chunk_size: int = 2, delay: float = 0.012):
+def pace_text(text: str, chunk_size: int = 2, delay: float = 0.0):
     """Smooth large DOM chunks into micro-streamed pieces."""
     if not text:
         return

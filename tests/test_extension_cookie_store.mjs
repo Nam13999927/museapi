@@ -11,13 +11,13 @@ function fixture({incognito = false, tab = true, stores, cookies, language = 'zh
   const calls = {reads: [], uploads: []};
   const elements = new Map();
   const element = id => {
-    if (!elements.has(id)) elements.set(id, {value: '', innerHTML: '', addEventListener() {}});
+    if (!elements.has(id)) elements.set(id, {value: '', innerHTML: '', addEventListener() {}, replaceChildren(node) { this.innerHTML = (node && node.textContent) || ''; }});
     return elements.get(id);
   };
   element('base').value = 'https://test.invalid';
   element('key').value = 'fixture-key';
   const context = vm.createContext({
-    document: {getElementById: element, querySelectorAll: () => [], documentElement: {}, title: ''},
+    document: {getElementById: element, querySelectorAll: () => [], createElement: () => ({className: '', textContent: ''}), documentElement: {}, title: ''},
     navigator: {language}, localStorage: {getItem: () => null},
     chrome: {
       storage: {local: {get: async () => ({}), set: async () => {}}},
@@ -54,7 +54,7 @@ for (const incognito of [false, true]) {
 }
 for (const options of [{tab: false}, {stores: [{id: 'wrong-default', tabIds: [99]}]}]) {
   const f = fixture(options);
-  await assert.rejects(f.run('grabCookies()'), /Cookie 存储区/);
+  await assert.rejects(f.run('grabCookies()'), /kho cookie|cookie store/i);
   assert.equal(f.calls.reads.length, 0, 'unknown store must fail closed');
   checks++;
 }
@@ -78,8 +78,8 @@ for (const options of [{tab: false}, {stores: [{id: 'wrong-default', tabIds: [99
   assert.equal(f.calls.uploads.length, 1);
   assert.equal(f.calls.uploads[0].body.cookies.hatch_sess, 'httpOnly%3Afixture%2Bvalue');
   assert.equal(f.calls.uploads[0].body.expires.hatch_sess, 2000000000);
-  assert.match(f.element('log').innerHTML, /Cookie 来源：当前无痕\/InPrivate窗口/);
-  assert.match(f.element('log').innerHTML, /请到管理页测试账号/);
+  assert.match(f.element('log').innerHTML, /Ẩn danh\/InPrivate/);
+  assert.match(f.element('log').innerHTML, /trang quản trị/i);
   checks++;
 }
 for (const options of [{tab: false}, {cookies: [cookie('')]}]) {
@@ -92,7 +92,7 @@ for (const options of [{tab: false}, {cookies: [cookie('')]}]) {
 {
   const f = fixture({incognito: true, language: 'en-US'});
   await f.run('run()');
-  assert.match(f.element('log').innerHTML, /current Incognito\/InPrivate window/);
+  assert.match(f.element('log').innerHTML, /Ẩn danh\/InPrivate|current Incognito\/InPrivate window/);
   checks++;
 }
 console.log(`PASS: ${checks} extension cookie-store, URL scope, duplicate precedence and import checks; no live cookies/network`);

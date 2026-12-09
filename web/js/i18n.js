@@ -601,7 +601,13 @@ if (LANG === 'vi') {
   new MutationObserver(muts => {
     for (const m of muts) {
       if (m.type === 'characterData') translateTree(m.target);
-      else if (m.type === 'attributes') translateTree(m.target);
+      else if (m.type === 'attributes') {
+        const el = m.target;
+        if (el && el.nodeType === 1 && !I18N_SKIP.has(el.tagName) && !el.closest('[data-no-i18n]') && m.attributeName) {
+          const v = el.getAttribute(m.attributeName);
+          if (v) { const n = t(v); if (n !== v) el.setAttribute(m.attributeName, n); }
+        }
+      }
       else m.addedNodes.forEach(translateTree);
     }
   }).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: I18N_ATTRS });

@@ -42,7 +42,7 @@ async function loadStatus(){
   }
 }
 
-function refreshAll(){ loadStatus(); loadPool(); loadApikey(); }
+function refreshAll(){ loadStatus(); loadPool(); loadApikey(); checkUpdates(false); }
 
 const UPDATE_DISMISS_PREFIX = 'muse2api_dismiss_update_';
 let _lastRemoteVer = '';
@@ -55,12 +55,12 @@ function dismissUpdateBanner(){
 }
 
 async function checkUpdates(force = false){
+  if (!KEY) return;
   const btn = $('verCheckBtn');
   if (btn) btn.disabled = true;
   try{
-    const r = await fetch(force ? '/admin/update/check?force=1' : '/admin/update/check');
-    if (!r.ok) return;
-    const d = await r.json();
+    const d = await api(force ? '/admin/update/check?force=1' : '/admin/update/check');
+    if (!d) return;
     const localVer = d.local_version || '—';
     if ($('appVersion')) $('appVersion').textContent = 'v' + localVer;
     if ($('verCurrent')) $('verCurrent').textContent = 'v' + localVer;
@@ -108,9 +108,8 @@ async function checkUpdates(force = false){
 }
 
 refreshAll();
-checkUpdates(false);
 setInterval(() => {
-  if (document.hidden) return;
+  if (document.hidden || authOK === false) return;
   loadStatus(); loadPool(true);
   if ($('tab-tasks').classList.contains('active')) loadTasks();
 }, 8000);

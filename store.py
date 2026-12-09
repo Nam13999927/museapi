@@ -10,7 +10,9 @@ import uuid
 
 from proxy import public_proxy
 
-_LOCK = threading.Lock()
+_ACC_LOCK = threading.Lock()
+_TASK_LOCK = threading.Lock()
+_LOCK = _ACC_LOCK
 MAX_TASKS = 500
 
 # 登录会话存在性检查；可用性仍须经上游认证（与 engine 一致）
@@ -113,6 +115,7 @@ class Store:
             if _is_pos(ce.get("hatch_vml")):
                 a["expires_at"] = int(ce["hatch_vml"])
         self.tasks: dict[str, dict] = _read(cfg.tasks_file, {})
+        self._last_task_write = 0.0
 
     # ---------- 账号 ----------
     def add_account(self, cookies: dict, label: str = "",
@@ -289,7 +292,7 @@ class Store:
 
     # ---------- 任务 ----------
     def create_task(self, kind: str, prompt: str) -> dict:
-        with _LOCK:
+        with _TASK_LOCK:
             tid = "task_" + uuid.uuid4().hex[:20]
             t = {"id": tid, "object": "task", "kind": kind, "prompt": prompt,
                  "status": "queued", "created_at": int(time.time()),
@@ -315,43 +318,50 @@ class Store:
                             break
                         self.tasks.pop(k, None)
             _write(self.cfg.tasks_file, self.tasks)
+            self._last_task_write = time.monotonic()
             return t
 
     def update_task(self, tid: str, **kw):
-        with _LOCK:
+        with _TASK_LOCK:
             t = self.tasks.get(tid)
             if not t:
                 return None
             t.update(kw)
             t["updated_at"] = int(time.time())
-            _write(self.cfg.tasks_file, self.tasks)
+            now_mono = time.monotonic()
+            important = any(k in kw for k in ("status", "result", "error", "account", "attempt"))
+            if important or (now_mono - self._last_task_write) >= 2.0:
+                _write(self.cfg.tasks_file, self.tasks)
+                self._last_task_write = now_mono
             return t
 
     def get_task(self, tid: str) -> dict | None:
-        with _LOCK:
+        with _TASK_LOCK:
             t = self.tasks.get(tid)
             return dict(t) if t is not None else None
 
     def list_tasks(self, limit: int = 50) -> list[dict]:
-        with _LOCK:
+        with _TASK_LOCK:
             items = sorted(self.tasks.values(),
                            key=lambda t: t.get("created_at") or 0, reverse=True)
             return [dict(t) for t in items[:limit]]
 
     def delete_task(self, tid: str) -> bool:
-        with _LOCK:
+        with _TASK_LOCK:
             if tid in self.tasks:
                 del self.tasks[tid]
                 _write(self.cfg.tasks_file, self.tasks)
+                self._last_task_write = time.monotonic()
                 return True
             return False
 
     def clear_tasks(self, keep: int = 0) -> int:
-        with _LOCK:
+        with _TASK_LOCK:
             items = sorted(self.tasks.values(),
                            key=lambda t: t.get("created_at") or 0, reverse=True)
             keep_ids = {t["id"] for t in items[:keep]}
             removed = len(self.tasks) - len(keep_ids)
             self.tasks = {k: v for k, v in self.tasks.items() if k in keep_ids}
             _write(self.cfg.tasks_file, self.tasks)
+            self._last_task_write = time.monotonic()
             return max(0, removed)

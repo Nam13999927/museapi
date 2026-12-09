@@ -152,7 +152,7 @@ async def _lifespan(_app: FastAPI):
 
 
 CFG.ensure_dirs()
-app = FastAPI(title="museapi", version="1.7.0", lifespan=_lifespan)
+app = FastAPI(title="museapi", version="1.7.1", lifespan=_lifespan)
 
 # Cookie 助手脚本从 muse.ai 页面发起导入请求，需要放行该来源；
 # 浏览器扩展从 chrome-extension:// 发起，也一并放行。
@@ -512,6 +512,15 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
     q = queue.Queue(maxsize=100)
     stop_event = threading.Event()
 
+    def _put_safe(item) -> bool:
+        while not stop_event.is_set():
+            try:
+                q.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
     def worker():
         cur_id = account_id
         cur_cookies = cookies
@@ -597,7 +606,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         cur_cookies, cur_prompt, cur_exp, timeout, **chat_kwargs
                     ):
                         yielded = True
-                        q.put(("data", chunk))
+                        if not _put_safe(("data", chunk)):
+                            return
                         if stop_event.is_set():
                             return
                     if meta is not None:
@@ -651,9 +661,9 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     if yielded:
                         break
             if last_exc is not None:
-                q.put(("error", last_exc))
+                _put_safe(("error", last_exc))
         except Exception as exc:
-            q.put(("error", exc))
+            _put_safe(("error", exc))
         finally:
             try:
                 if stop_event.is_set() and cur_id and cur_reuse and not completed:
@@ -669,7 +679,17 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 finally:
                     if slot_acquired:
                         GEN_LOCK.release()
-                    q.put(("done", None))
+                    try:
+                        q.put_nowait(("done", None))
+                    except queue.Full:
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            q.put_nowait(("done", None))
+                        except queue.Full:
+                            pass
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -726,7 +746,11 @@ def _select_account_and_prompt(parsed):
             prompt = build_delta_prompt(compacted[delta_idx:], parsed.tools, parsed.tool_choice)
             return acc, prompt, entry.thread_url, full_prompt, sys_h, tools_h, msg_hashes
 
-    acc = store.pick_account(rotate=True)
+    with ACCOUNT_POOL.cond:
+        busy_snapshot = set(ACCOUNT_POOL.busy_accounts)
+    acc = store.pick_account(rotate=True, exclude_ids=busy_snapshot)
+    if acc is None:
+        acc = store.pick_account(rotate=True)
     return acc, full_prompt, None, full_prompt, sys_h, tools_h, msg_hashes
 
 
@@ -1638,13 +1662,13 @@ def _persist_env(key: str, value: str):
     with _ENV_LOCK:
         os.makedirs(env_dir, exist_ok=True)
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8-sig") as f:
                 lines = f.read().splitlines()
         except OSError:
             lines = []
         found = False
         for i, ln in enumerate(lines):
-            if ln.strip().startswith(key + "="):
+            if ln.lstrip("\ufeff").strip().startswith(key + "="):
                 lines[i] = f"{key}={value}"
                 found = True
         if not found:
@@ -1788,28 +1812,17 @@ async def run_keepalive_all(force: bool = False) -> dict:
 
 
 def _warmup_browser_sync():
-    """后台静默预热浏览器与首个可用账号的 WebSocket 隧道，使重启后首条请求也秒回。"""
+    """后台静默预热浏览器进程，使重启后首条请求更快就绪。"""
     if getattr(engine, "current_acc_id", None) and engine.page is not None:
         return
     if not GEN_LOCK.acquire(blocking=False):
         return
-    acc = None
     try:
-        acc = ACCOUNT_POOL.acquire(rotate=False, timeout=0.1, record_use=False)
-        log.info("【浏览器预热】正在后台预热账号 %s (%s) 的热备标签页...", acc.get("label"), acc["id"])
-        _bind_account_proxy(acc)
-        refreshed = _renew_and_persist(acc["id"], wake_vm=True, force=False) or acc
         engine.start()
-        engine.ensure_page(refreshed["cookies"], refreshed.get("cookies_exp"), account_id=acc["id"])
-        log.info("【浏览器预热】账号 %s (%s) 热备标签页与 WebSocket 已就绪", acc.get("label"), acc["id"])
+        log.info("【浏览器预热】Chromium 主进程已就绪")
     except Exception as exc:  # noqa: BLE001
         log.warning("【浏览器预热】预热异常: %s", exc)
     finally:
-        # Warmup runs in a worker thread; do not retain its account reservation or page.
-        engine.close_current_page()
-        _clear_account_proxy()
-        if acc:
-            ACCOUNT_POOL.release(acc["id"])
         GEN_LOCK.release()
 
 

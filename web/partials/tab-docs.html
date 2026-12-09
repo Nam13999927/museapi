@@ -18,7 +18,7 @@
         </label>
       </div>
       <div id="toolNote" class="hint" style="margin:0 0 10px"></div>
-      <pre class="code" id="toolSnippetBox"><span class="cp" onclick="copyToolSnippet()">Copy</span><span id="toolSnippet">Loading…</span></pre>
+      <pre class="code" id="toolSnippetBox"><span class="cp" onclick="copyToolSnippet()">Copy</span><span id="toolSnippet" data-no-i18n>Loading…</span></pre>
     </div>
 
     <div class="card doc">
@@ -78,7 +78,7 @@ curl -X POST <span class="s">"BASE/v1/videos"</span> \
 
 <span class="c"># ② Poll for the result</span>
 curl <span class="s">"BASE/v1/videos/task_xxx"</span> -H <span class="s">"Authorization: Bearer $MUSE2API_KEY"</span>
-<span class="c"># → {"status":"succeeded","result":{"url":"/v1/media/xxx.mp4"}}</span></pre>
+<span class="c"># → {"status":"completed","result":{"url":"/v1/media/xxx.mp4"}}</span></pre>
 
       <h4>5. Python (openai SDK compatible)</h4>
       <pre class="code"><span class="cp" onclick="cp(this)">Copy</span><span class="k">from</span> openai <span class="k">import</span> OpenAI
@@ -97,7 +97,7 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
 <span class="k">while</span> <span class="k">True</span>:
     s = requests.get(<span class="s">f"BASE/v1/videos/{t['id']}"</span>,
                      headers={<span class="s">"Authorization"</span>:<span class="s">"Bearer m2a_..."</span>}).json()
-    <span class="k">if</span> s[<span class="s">"status"</span>] <span class="k">in</span> (<span class="s">"succeeded"</span>,<span class="s">"failed"</span>): <span class="k">break</span>
+    <span class="k">if</span> s[<span class="s">"status"</span>] <span class="k">in</span> (<span class="s">"completed"</span>,<span class="s">"succeeded"</span>,<span class="s">"failed"</span>): <span class="k">break</span>
     time.sleep(<span class="s">5</span>)
 <span class="k">print</span>(s)</pre>
 

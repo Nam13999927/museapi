@@ -111,12 +111,17 @@
 
   let pageIssue = '';
   for (const el of document.querySelectorAll('span, div, p, button')) {
-    if (el.children.length > 0 || !isVis(el)) continue;
-    if (el.closest('pre, code, textarea, [data-hatch-assistant-message-body], [data-message-role="assistant"], [data-message-role="user"]')) continue;
+    if (el.children.length > 0) continue;
     const t = (el.textContent || '').trim();
     if (!t || t.length > 60) continue;
-    if (/^still sending\b/i.test(t)) { pageIssue = 'still_sending'; break; }
-    if (t.length <= 40 && /^connecting\.{0,3}$/i.test(t)) { pageIssue = 'connecting'; break; }
+    const issue = /^still sending\b/i.test(t)
+      ? 'still_sending'
+      : (t.length <= 40 && /^connecting\.{0,3}$/i.test(t) ? 'connecting' : '');
+    if (!issue) continue;
+    if (el.closest('pre, code, textarea, [data-hatch-assistant-message-body], [data-message-role="assistant"], [data-message-role="user"]')) continue;
+    if (!isVis(el)) continue;
+    pageIssue = issue;
+    break;
   }
 
   return JSON.stringify({

@@ -7,11 +7,11 @@ SERVICE_NAME="museapi.service"
 UNIT_DIR="$HOME/.config/systemd/user"
 UNIT_FILE="$UNIT_DIR/$SERVICE_NAME"
 LOG_DIR="${MUSE2API_HOME:-$HOME/.local/share/museapi}"
-LOG_FILE="$LOG_DIR/server.log"
+LOG_FILE="$LOG_DIR/logs/museapi.log"
 
 case "$CMD" in
   install-service)
-    mkdir -p "$UNIT_DIR" "$LOG_DIR"
+    mkdir -p "$UNIT_DIR" "$LOG_DIR/logs"
     pkill -f "uvicorn app:app" >/dev/null 2>&1 || true
     sleep 1
     cat > "$UNIT_FILE" <<EOF

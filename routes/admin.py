@@ -547,22 +547,38 @@ def create_router(rt) -> tuple[APIRouter, dict]:
             headers["Content-Disposition"] = 'attachment; filename="get_muse_cookie.py"'
         return FileResponse(p, media_type="text/x-python", headers=headers)
 
+    _EXT_ZIP_CACHE: dict[str, Any] = {"mtime": -1.0, "data": None}
+    _EXT_ZIP_LOCK = threading.Lock()
+
     @router.get("/admin/extension")
     def extension_zip():
         src = os.path.join(rt.BASE_DIR, "extension")
         if not os.path.isdir(src):
             raise HTTPException(404, "Extension directory is missing")
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-            for root, dirs, names in os.walk(src):
-                dirs.sort()
-                for name in sorted(names):
-                    p = os.path.join(root, name)
-                    relative_path = os.path.relpath(p, src).replace(os.sep, "/")
-                    z.write(p, f"muse2api-extension/{relative_path}")
-        buf.seek(0)
+        max_mtime = 0.0
+        file_list: list[tuple[str, str]] = []
+        for root, dirs, names in os.walk(src):
+            dirs.sort()
+            for name in sorted(names):
+                p = os.path.join(root, name)
+                try:
+                    max_mtime = max(max_mtime, os.path.getmtime(p))
+                except OSError:
+                    pass
+                file_list.append((p, os.path.relpath(p, src).replace(os.sep, "/")))
+        with _EXT_ZIP_LOCK:
+            if _EXT_ZIP_CACHE["data"] is not None and _EXT_ZIP_CACHE["mtime"] == max_mtime:
+                content = _EXT_ZIP_CACHE["data"]
+            else:
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                    for p, rel_path in file_list:
+                        z.write(p, f"muse2api-extension/{rel_path}")
+                content = buf.getvalue()
+                _EXT_ZIP_CACHE["mtime"] = max_mtime
+                _EXT_ZIP_CACHE["data"] = content
         return Response(
-            content=buf.getvalue(),
+            content=content,
             media_type="application/zip",
             headers={
                 "Content-Disposition": 'attachment; filename="muse2api-extension.zip"',
@@ -714,26 +730,32 @@ def create_router(rt) -> tuple[APIRouter, dict]:
     _BANNED_OWNER = "czg86389" + "-hub"
     _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
-    def _parse_semver(ver: str) -> tuple[int, ...]:
+    def _parse_semver(ver: str) -> tuple[tuple[int, ...], bool]:
         cleaned = (ver or "").strip().lstrip("vV")
-        core = cleaned.split("-", 1)[0].split("+", 1)[0]
+        no_build = cleaned.split("+", 1)[0]
+        is_pre = "-" in no_build
+        core = no_build.split("-", 1)[0]
         parts = []
         for seg in core.split("."):
             m = re.match(r"^(\d+)", seg.strip())
             if not m:
                 break
             parts.append(int(m.group(1)))
-        return tuple(parts) or (0,)
+        return (tuple(parts) or (0,)), is_pre
 
     def _is_newer_version(remote_ver: str, local_ver: str) -> bool:
         if not remote_ver:
             return False
-        rp = _parse_semver(remote_ver)
-        lp = _parse_semver(local_ver)
+        rp, r_pre = _parse_semver(remote_ver)
+        lp, l_pre = _parse_semver(local_ver)
+        if r_pre and not l_pre:
+            return False
         n = max(len(rp), len(lp))
         rp = rp + (0,) * (n - len(rp))
         lp = lp + (0,) * (n - len(lp))
-        return rp > lp
+        if rp != lp:
+            return rp > lp
+        return l_pre and not r_pre
 
     def _normalize_github_repo(raw: str) -> str:
         s = (raw or "").strip()
@@ -887,7 +909,7 @@ def create_router(rt) -> tuple[APIRouter, dict]:
             "remote_msg": "",
             "remote_time": remote_time,
             "has_update": has_update,
-            "up_to_date": not has_update,
+            "up_to_date": (not has_update) if not check_error else None,
             "local_dirty": False,
             "check_error": check_error,
             "managed_deployment": False,
@@ -908,7 +930,7 @@ def create_router(rt) -> tuple[APIRouter, dict]:
 
     @router.get("/admin/update/check")
     @router.get("/admin/repo/status")
-    async def admin_check_update(force: bool = False):
+    async def admin_check_update(force: bool = False, _=Depends(rt.auth)):
         return await asyncio.to_thread(_local_update_status, force)
 
     @router.post("/admin/update/upgrade")

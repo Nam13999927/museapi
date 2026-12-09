@@ -48,26 +48,37 @@ fi
 PORT="${PORT:-18610}"
 
 open_admin_browser() {
-  local key url
+  local key browser_host url
   key="$(read_env_val MUSE2API_KEY)"
-  if [ -n "$key" ]; then
-    url="http://${HOST}:${PORT}/?key=${key}"
-  else
-    url="http://${HOST}:${PORT}/"
+  browser_host="$HOST"
+  if [ "$browser_host" = "0.0.0.0" ] || [ -z "$browser_host" ]; then
+    browser_host="127.0.0.1"
   fi
+  url="$("$VENV/bin/python" - "$browser_host" "$PORT" "$key" <<'PY'
+import sys
+from urllib.parse import quote
+h, p, k = sys.argv[1], sys.argv[2], sys.argv[3].strip()
+print(f"http://{h}:{p}/#key={quote(k, safe='')}" if k else f"http://{h}:{p}/")
+PY
+)"
   if command -v open >/dev/null 2>&1; then
     open "$url" >/dev/null 2>&1 || true
   elif command -v xdg-open >/dev/null 2>&1; then
     xdg-open "$url" >/dev/null 2>&1 || true
   else
-    echo "[*] Open in your browser: http://${HOST}:${PORT}/"
+    echo "[*] Open in your browser: http://${browser_host}:${PORT}/"
   fi
 }
 
 is_healthy() {
-  "$VENV/bin/python" - "http://${HOST}:${PORT}/healthz" <<'PY' >/dev/null 2>&1
+  local check_host="$HOST"
+  if [ "$check_host" = "0.0.0.0" ] || [ -z "$check_host" ]; then
+    check_host="127.0.0.1"
+  fi
+  "$VENV/bin/python" - "http://${check_host}:${PORT}/healthz" <<'PY' >/dev/null 2>&1
 import sys, urllib.request
-with urllib.request.urlopen(sys.argv[1], timeout=1.5) as r:
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(sys.argv[1], timeout=1.5) as r:
     sys.exit(0 if r.status == 200 else 1)
 PY
 }

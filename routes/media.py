@@ -10,6 +10,7 @@ import time
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import ValidationError
 
 from generation_timing import TaskTiming
 from thumbnails import ThumbnailUnavailable, clear_thumbnail, source_version, video_thumbnail
@@ -243,16 +244,19 @@ def create_router(rt) -> tuple[APIRouter, dict]:
         if not prompt:
             prompt = "Generate an image based on this reference image"
 
-        req_obj = rt.ImageRequest(
-            prompt=prompt,
-            model=model,
-            size=size,
-            aspect_ratio=aspect_ratio,
-            response_format=response_format,
-            timeout=timeout,
-            images=ref_image_data,
-            **{"async": async_mode},
-        )
+        try:
+            req_obj = rt.ImageRequest(
+                prompt=prompt,
+                model=model,
+                size=size,
+                aspect_ratio=aspect_ratio,
+                response_format=response_format,
+                timeout=timeout,
+                images=ref_image_data,
+                **{"async": async_mode},
+            )
+        except ValidationError as exc:
+            raise HTTPException(422, str(exc)) from exc
         ref_image_data = await asyncio.to_thread(_prepare_reference_images, ref_image_data)
         full_prompt = rt.build_image_prompt(req_obj, rt._reference_kinds(ref_image_data))
         gen_timeout = timeout or rt.CFG.image_timeout
@@ -272,6 +276,12 @@ def create_router(rt) -> tuple[APIRouter, dict]:
     @router.post("/v1/videos")
     @router.post("/v1/videos/generations")
     async def create_video(req: rt.VideoRequest, _=Depends(rt.auth)):
+        pending = sum(
+            1 for t in rt.store.list_tasks(50)
+            if t.get("kind") == "video" and t.get("status") in ("queued", "processing")
+        )
+        if pending >= 16:
+            raise HTTPException(429, "Too many queued/running video tasks; please retry after some finish")
         ref_images = await asyncio.to_thread(_prepare_reference_images, rt._video_references(req))
         prompt = rt.build_video_prompt(req, rt._reference_kinds(ref_images))
         timeout = req.timeout or rt.CFG.video_timeout

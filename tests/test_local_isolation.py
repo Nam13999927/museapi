@@ -59,10 +59,13 @@ async def _asgi_req(method: str, path: str, body: dict | None = None, headers: d
 class LocalIsolationTests(unittest.TestCase):
     def test_update_check_is_local_only_without_network(self):
         with patch.object(app_mod.CFG, "api_key", "local-test-key"):
+            hdrs = {"Authorization": "Bearer local-test-key"}
+            unauth_code, _ = asyncio.run(_asgi_req("GET", "/admin/update/check"))
+            self.assertEqual(unauth_code, 401)
             with patch.dict(os.environ, {"MUSE2API_UPDATE_CHECK": "0"}, clear=False):
                 with patch("routes.admin.requests.get") as mock_get:
                     for path in ("/admin/update/check", "/admin/repo/status"):
-                        code, body = asyncio.run(_asgi_req("GET", path))
+                        code, body = asyncio.run(_asgi_req("GET", path, headers=hdrs))
                         self.assertEqual(code, 200)
                         data = json.loads(body)
                         self.assertTrue(data["local_only"])
@@ -75,7 +78,7 @@ class LocalIsolationTests(unittest.TestCase):
             banned = "czg86389" + "-hub/muse2api"
             with patch.dict(os.environ, {"MUSE2API_UPDATE_CHECK": "1", "MUSE2API_UPDATE_REPO": banned}, clear=False):
                 with patch("routes.admin.requests.get") as mock_get:
-                    code, body = asyncio.run(_asgi_req("GET", "/admin/update/check"))
+                    code, body = asyncio.run(_asgi_req("GET", "/admin/update/check", headers=hdrs))
                     self.assertEqual(code, 200)
                     data = json.loads(body)
                     self.assertTrue(data["local_only"])
@@ -91,32 +94,35 @@ class LocalIsolationTests(unittest.TestCase):
             "highlights_vi": ["Bản mới test"],
             "highlights_en": ["Test release"],
         }
-        with patch.dict(os.environ, {"MUSE2API_UPDATE_CHECK": "1", "MUSE2API_UPDATE_REPO": "Nam13999927/museapi"}, clear=False):
-            with patch("routes.admin.requests.get", return_value=fake_resp) as mock_get:
-                code, body = asyncio.run(_asgi_req("GET", "/admin/update/check?force=1"))
-                self.assertEqual(code, 200)
-                data = json.loads(body)
-                self.assertFalse(data["local_only"])
-                self.assertTrue(data["has_update"])
-                self.assertFalse(data["up_to_date"])
-                self.assertEqual(data["remote_version"], "1.8.0")
-                self.assertEqual(data["release_url"], "https://github.com/Nam13999927/museapi/releases")
-                self.assertEqual(mock_get.call_args[0][0], "https://raw.githubusercontent.com/Nam13999927/museapi/main/version.json")
-                hdrs = mock_get.call_args[1].get("headers", {})
-                self.assertNotIn("Authorization", hdrs)
-                self.assertNotIn("Cookie", hdrs)
+        with patch.object(app_mod.CFG, "api_key", "local-test-key"):
+            hdrs = {"Authorization": "Bearer local-test-key"}
+            with patch.dict(os.environ, {"MUSE2API_UPDATE_CHECK": "1", "MUSE2API_UPDATE_REPO": "Nam13999927/museapi"}, clear=False):
+                with patch("routes.admin.requests.get", return_value=fake_resp) as mock_get:
+                    code, body = asyncio.run(_asgi_req("GET", "/admin/update/check?force=1", headers=hdrs))
+                    self.assertEqual(code, 200)
+                    data = json.loads(body)
+                    self.assertFalse(data["local_only"])
+                    self.assertTrue(data["has_update"])
+                    self.assertFalse(data["up_to_date"])
+                    self.assertEqual(data["remote_version"], "1.8.0")
+                    self.assertEqual(data["release_url"], "https://github.com/Nam13999927/museapi/releases")
+                    self.assertEqual(mock_get.call_args[0][0], "https://raw.githubusercontent.com/Nam13999927/museapi/main/version.json")
+                    req_hdrs = mock_get.call_args[1].get("headers", {})
+                    self.assertNotIn("Authorization", req_hdrs)
+                    self.assertNotIn("Cookie", req_hdrs)
 
-                # Subsequent non-force call uses cache
-                code2, body2 = asyncio.run(_asgi_req("GET", "/admin/update/check"))
-                self.assertEqual(code2, 200)
-                self.assertEqual(mock_get.call_count, 1)
+                    # Subsequent non-force call uses cache
+                    code2, body2 = asyncio.run(_asgi_req("GET", "/admin/update/check", headers=hdrs))
+                    self.assertEqual(code2, 200)
+                    self.assertEqual(mock_get.call_count, 1)
 
-            with patch("routes.admin.requests.get", side_effect=RuntimeError("network unreachable")):
-                code3, body3 = asyncio.run(_asgi_req("GET", "/admin/update/check?force=1"))
-                self.assertEqual(code3, 200)
-                data3 = json.loads(body3)
-                self.assertFalse(data3["has_update"])
-                self.assertIn("network unreachable", data3["check_error"])
+                with patch("routes.admin.requests.get", side_effect=RuntimeError("network unreachable")):
+                    code3, body3 = asyncio.run(_asgi_req("GET", "/admin/update/check?force=1", headers=hdrs))
+                    self.assertEqual(code3, 200)
+                    data3 = json.loads(body3)
+                    self.assertFalse(data3["has_update"])
+                    self.assertIsNone(data3["up_to_date"])
+                    self.assertIn("network unreachable", data3["check_error"])
 
     def test_upgrade_pull_and_push_disabled_with_410(self):
         with patch.object(app_mod.CFG, "api_key", "local-test-key"):

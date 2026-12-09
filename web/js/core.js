@@ -3,15 +3,18 @@ const $ = id => document.getElementById(id);
 const KEY_STORE = 'muse2api_key';
 const EXT_NOTICE_DISMISS_STORE = 'muse2api_dismiss_ext_notice_1_0_3';
 const _qs = new URLSearchParams(location.search);
-const _qsKey = (_qs.get('key') || '').trim();
-let KEY = _qsKey || localStorage.getItem(KEY_STORE) || '';
-if (_qsKey) {
-  try { localStorage.setItem(KEY_STORE, _qsKey); } catch(_) {}
-}
-if (_qsKey && history.replaceState) {
-  _qs.delete('key');
-  const _cleanUrl = location.pathname + (_qs.toString() ? '?' + _qs.toString() : '') + location.hash;
-  history.replaceState(null, '', _cleanUrl);
+const _hashQs = new URLSearchParams(location.hash.startsWith('#') ? location.hash.slice(1) : '');
+const _urlKey = (_hashQs.get('key') || _qs.get('key') || '').trim();
+let KEY = _urlKey || localStorage.getItem(KEY_STORE) || '';
+if (_urlKey) {
+  try { localStorage.setItem(KEY_STORE, _urlKey); } catch(_) {}
+  if (history.replaceState) {
+    _qs.delete('key');
+    _hashQs.delete('key');
+    const _newSearch = _qs.toString() ? '?' + _qs.toString() : '';
+    const _newHash = _hashQs.toString() ? '#' + _hashQs.toString() : '';
+    history.replaceState(null, '', location.pathname + _newSearch + _newHash);
+  }
 }
 $('key').value = KEY;
 $('key').addEventListener('keydown', e => { if (e.key === 'Enter') saveKey(); });
@@ -120,7 +123,7 @@ function ago(ts){
 }
 function cp(el){
   const txt = el.parentElement.innerText.replace(/^(Copy|Sao chép)\n?/, '');
-  navigator.clipboard.writeText(txt).then(() => toast('Copied', 'ok'));
+  copyText(txt);
 }
 
 /* ================= Tabs ================= */
@@ -356,6 +359,7 @@ async function rotateKey(){
     localStorage.setItem(KEY_STORE, KEY);
     $('key').value = KEY;
     keyShown = true; renderKey();
+    fillExtFields($('inBase').value);
     $('cmdText').textContent = buildCmd($('inBase').value);
     toast('New key generated and active immediately; this page has been updated', 'ok');
   }catch(e){ toast('Generation failed: ' + e.message, 'bad'); }

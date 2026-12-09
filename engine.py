@@ -680,9 +680,9 @@ class MuseEngine:
                     cur_cookies, cur_exp, rotated)
             vm_id = sj.get("vm_id")
             vm_state = sj.get("vm_state")
-            wake_ok = False
+            wake_ok = vm_state == "RUNNING"
             wake_requested = False
-            if wake_vm and vm_id and vm_state != "DISABLED":
+            if wake_vm and vm_id and vm_state not in ("DISABLED", "RUNNING"):
                 try:
                     headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cur_cookies.items() if v)
                     rw = requests.post("https://muse.ai/api/hatch/vm/wake", headers=headers, json={
@@ -741,6 +741,7 @@ class MuseEngine:
         except Exception:
             pass
         now = time.time()
+        cookie_list: list[dict] = []
         for name, value in cookies.items():
             if not value:
                 continue
@@ -750,18 +751,26 @@ class MuseEngine:
             except (TypeError, ValueError):
                 exp_val = now + 7 * 86400
             for dom in (".muse.ai", "muse.ai"):
-                params = {
+                cookie_list.append({
                     "name": name,
                     "value": value,
                     "domain": dom,
                     "path": "/",
                     "secure": True,
                     "expires": exp_val,
-                }
-                try:
-                    page.send("Network.setCookie", params)
-                except Exception:  # noqa: BLE001
-                    pass
+                })
+        if not cookie_list:
+            return
+        try:
+            page.send("Network.setCookies", {"cookies": cookie_list})
+            return
+        except Exception:  # noqa: BLE001
+            pass
+        for params in cookie_list:
+            try:
+                page.send("Network.setCookie", params)
+            except Exception:  # noqa: BLE001
+                pass
 
     def read_cookies(self) -> dict[str, dict]:
         """从当前页面读回 cookie（**包含 httpOnly**，这是网页 JS 做不到的）。
@@ -1303,14 +1312,18 @@ class MuseEngine:
         try:
             self.page.js(
                 "(function(){"
-                "var els=[...document.querySelectorAll('*')].filter(function(e){"
-                "var s=getComputedStyle(e);"
-                "return (s.overflowY==='auto'||s.overflowY==='scroll')"
-                "&&e.scrollHeight>e.clientHeight+100;});"
-                "els.sort(function(a,b){return b.scrollHeight-a.scrollHeight;});"
-                "if(els[0])els[0].scrollTop=els[0].scrollHeight;"
+                "var se=window.__bridgeScrollEl;"
+                "if(!se||!se.isConnected||se.scrollHeight<=se.clientHeight+100){"
+                "se=document.querySelector('main [class*=\"scroll\"],[class*=\"hatch-chat-scroll\"],[class*=\"chat-scroll\"]');"
+                "if(!se||se.scrollHeight<=se.clientHeight+100){"
+                "var els=[...document.querySelectorAll('main div, main, section')].filter(function(e){"
+                "if(e.scrollHeight<=e.clientHeight+100)return false;"
+                "var s=getComputedStyle(e);return s.overflowY==='auto'||s.overflowY==='scroll';});"
+                "els.sort(function(a,b){return b.scrollHeight-a.scrollHeight;});se=els[0]||null;}"
+                "window.__bridgeScrollEl=se;}"
+                "if(se)se.scrollTop=se.scrollHeight;"
                 "var s=document.scrollingElement||document.body;"
-                "s.scrollTop=s.scrollHeight;"
+                "if(s)s.scrollTop=s.scrollHeight;"
                 "var el=document.querySelector('textarea');"
                 "if(el)el.scrollIntoView({block:'end'});return 1;})()")
         except Exception:  # noqa: BLE001

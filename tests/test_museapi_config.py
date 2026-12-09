@@ -63,16 +63,6 @@ class MuseapiConfigTests(unittest.TestCase):
         self.assertEqual(os.path.normpath(found), str(newer))
 
     def test_load_dotenv_handles_utf8_bom(self):
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            env_file = Path(tmp_dir) / ".env"
-            env_file.write_bytes(b"\xef\xbb\xbfMUSE2API_KEY=sk-muse-bom-test\n")
-            with patch.dict(os.environ, {"MUSE2API_HOME": tmp_dir}, clear=False):
-                os.environ.pop("MUSE2API_KEY", None)
-                config._load_dotenv()
-                self.assertEqual(os.environ.get("MUSE2API_KEY"), "sk-muse-bom-test")
-                os.environ.pop("MUSE2API_KEY", None)
-
-    def test_load_dotenv_handles_utf8_bom(self):
         with tempfile.TemporaryDirectory() as tmp:
             env_file = Path(tmp) / ".env"
             env_file.write_bytes(b"\xef\xbb\xbfMUSE2API_KEY=sk-muse-bomtest123\r\nMUSE2API_PORT=18610\r\n")

@@ -76,9 +76,12 @@ New-Item -ItemType Directory -Force -Path $MuseHome, $DataDir, $LogsDir, $Profil
 Write-Host "[2/5] Creating virtual environment and installing packages..."
 if (-not (Test-Path $VenvPy)) {
     & $SysPy -m venv $VenvDir
+    if ($LASTEXITCODE -ne 0) { throw "Failed to create virtual environment (exit $LASTEXITCODE)." }
 }
 & $VenvPy -m pip install --upgrade pip -q
+if ($LASTEXITCODE -ne 0) { throw "Failed to upgrade pip (exit $LASTEXITCODE)." }
 & $VenvPy -m pip install -r (Join-Path $RepoDir "requirements.txt") pystray Pillow -q
+if ($LASTEXITCODE -ne 0) { throw "Failed to install Python dependencies (exit $LASTEXITCODE)." }
 
 Write-Host "[3/5] Preparing Muse icon..."
 $RepoIco = Join-Path $RepoDir "assets\muse.ico"

@@ -2,7 +2,10 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VENV="${MUSEAPI_VENV:-$HOME/.cache/museapi/.venv}"
+VENV="${MUSEAPI_VENV:-$HOME/.local/share/museapi/venv}"
+if [ ! -x "$VENV/bin/pytest" ] && [ -x "$HOME/.cache/museapi/.venv/bin/pytest" ]; then
+  VENV="$HOME/.cache/museapi/.venv"
+fi
 TMP_HOME="$(mktemp -d /tmp/museapi-test-XXXXXX)"
 trap 'rm -rf "$TMP_HOME"' EXIT
 

@@ -1,27 +1,21 @@
 @echo off
 setlocal
 set "REPO_DIR=%~dp0.."
-set /p ACC_LABEL="Nhap nhan tai khoan (Enter de bo qua, vd: acc-1): "
+set "MUSE_HOME=%MUSE2API_HOME%"
+if "%MUSE_HOME%"=="" set "MUSE_HOME=%LOCALAPPDATA%\museapi"
 
-set "ENV_FILE=%LOCALAPPDATA%\museapi\.env"
+set "ENV_FILE=%MUSE_HOME%\.env"
 if not exist "%ENV_FILE%" set "ENV_FILE=%REPO_DIR%\.env"
 
-set "M2A_KEY="
-if exist "%ENV_FILE%" (
-  for /f "usebackq tokens=1,* delims==" %%a in ("%ENV_FILE%") do (
-    if /I "%%a"=="MUSE2API_KEY" set "M2A_KEY=%%b"
-  )
-)
+set "PY_EXE=%MUSE_HOME%\venv\Scripts\python.exe"
+if not exist "%PY_EXE%" set "PY_EXE=python"
 
+set "M2A_KEY="
 set "M2A_PORT=18610"
 if exist "%ENV_FILE%" (
-  for /f "usebackq tokens=1,* delims==" %%a in ("%ENV_FILE%") do (
-    if /I "%%a"=="MUSE2API_PORT" if not "%%b"=="" set "M2A_PORT=%%b"
-  )
+  for /f "usebackq delims=" %%k in (`"%PY_EXE%" -c "import sys; p=sys.argv[1]; kv={}; [kv.setdefault(l.strip().lstrip('\ufeff').split('=',1)[0].strip(), l.strip().split('=',1)[1].strip().strip('\"''')) for l in open(p, encoding='utf-8-sig', errors='ignore') if l.strip() and not l.strip().startswith('#') and '=' in l]; print(kv.get('MUSE2API_KEY',''))" "%ENV_FILE%"`) do set "M2A_KEY=%%k"
+  for /f "usebackq delims=" %%p in (`"%PY_EXE%" -c "import sys; p=sys.argv[1]; kv={}; [kv.setdefault(l.strip().lstrip('\ufeff').split('=',1)[0].strip(), l.strip().split('=',1)[1].strip().strip('\"''')) for l in open(p, encoding='utf-8-sig', errors='ignore') if l.strip() and not l.strip().startswith('#') and '=' in l]; print(kv.get('MUSE2API_PORT','18610') or '18610')" "%ENV_FILE%"`) do set "M2A_PORT=%%p"
 )
-
-set "PY_EXE=%LOCALAPPDATA%\museapi\venv\Scripts\python.exe"
-if not exist "%PY_EXE%" set "PY_EXE=python"
 
 if "%M2A_KEY%"=="" (
   echo [!] Khong tim thay MUSE2API_KEY trong %ENV_FILE%
@@ -30,6 +24,7 @@ if "%M2A_KEY%"=="" (
   exit /b 1
 )
 
+set /p ACC_LABEL="Nhap nhan tai khoan (Enter de bo qua, vd: acc-1): "
 set "MUSE2API_KEY=%M2A_KEY%"
 set "M2A_KEY="
 

@@ -41,6 +41,14 @@ class PublicSafeTests(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertNotIn("AbCdEfGhIjKlMnOp", findings[0][1])
 
+        vml_cookie = "hatch_vml=ZyXwVuTsRqPoNmLkJiHgFeDcBa654321"
+        self.assertEqual(len(guard.scan_text("notes.txt", vml_cookie)), 1)
+
+        proxy_leak = "proxy=socks5://alice:s3cr3tPass@198.51.100.1:1080"
+        proxy_findings = guard.scan_text("notes.txt", proxy_leak)
+        self.assertEqual(len(proxy_findings), 1)
+        self.assertNotIn("s3cr3tPass", proxy_findings[0][1])
+
         dummy = 'cookies = {"hatch_sess": "test_dummy_cookie_value"}'
         self.assertEqual(guard.scan_text("tests/sample.py", dummy), [])
 

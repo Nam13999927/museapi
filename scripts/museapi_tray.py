@@ -85,7 +85,7 @@ def build_admin_url(host: str, port: int, api_key: str = "") -> str:
     base = f"http://{host}:{port}/"
     key = (api_key or "").strip()
     if key:
-        return f"{base}?key={quote(key, safe='')}"
+        return f"{base}#key={quote(key, safe='')}"
     return base
 
 
@@ -120,6 +120,8 @@ def copy_to_clipboard(text: str) -> bool:
 
 def build_server_env(muse_home: Path, profile_root: Path | None = None) -> dict[str, str]:
     env = dict(os.environ)
+    if (muse_home / ".env").is_file():
+        env.pop("MUSE2API_KEY", None)
     env["MUSE2API_HOME"] = str(muse_home)
     env["MUSE2API_PROFILE_ROOT"] = str(profile_root or (muse_home / "profiles"))
     env["MUSE2API_AUTO_UPDATE"] = "0"
@@ -156,11 +158,26 @@ def build_tray_image(status: str = "starting", icon_path: Path | None = None) ->
     return base
 
 
+def _win_kernel32():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    k32.SetInformationJobObject.restype = wintypes.BOOL
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
 def acquire_single_instance_mutex(name: str = MUTEX_NAME):
     """Acquire a named Win32 mutex; return None if another tray instance already holds it."""
     if os.name != "nt":
         return object()
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = _win_kernel32()
     handle = kernel32.CreateMutexW(None, False, name)
     if not handle:
         return None
@@ -174,7 +191,7 @@ def _create_kill_on_close_job():
     if os.name != "nt":
         return None
     try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32 = _win_kernel32()
         job = kernel32.CreateJobObjectW(None, None)
         if not job:
             return None
@@ -225,7 +242,7 @@ def _assign_proc_to_job(job, proc) -> None:
     try:
         handle = getattr(proc, "_handle", None)
         if handle:
-            ctypes.windll.kernel32.AssignProcessToJobObject(job, int(handle))
+            _win_kernel32().AssignProcessToJobObject(job, int(handle))
     except Exception:
         pass
 
@@ -332,11 +349,8 @@ class MuseServerController:
             self.proc = None
             if proc is not None and proc.poll() is None:
                 try:
-                    if os.name == "nt":
-                        proc.send_signal(signal.CTRL_BREAK_EVENT)
-                    else:
-                        proc.terminate()
-                    proc.wait(timeout=3.5)
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
                 except Exception:
                     pass
                 if proc.poll() is None:
@@ -401,10 +415,17 @@ def run_tray() -> int:
 
     ctrl = MuseServerController(muse_home=muse_home, port=port)
     stopping = threading.Event()
+    restarting = threading.Event()
+    state_lock = threading.Lock()
+    last_state = ["starting"]
     local_ico = muse_home / "muse.ico"
     icon_hint = ASSETS_PNG if ASSETS_PNG.is_file() else (local_ico if local_ico.is_file() else ASSETS_ICO)
 
     def _set_state(icon: pystray.Icon, state: str, title: str) -> None:
+        with state_lock:
+            if last_state[0] == state and getattr(icon, "title", None) == title:
+                return
+            last_state[0] = state
         try:
             icon.icon = build_tray_image(state, icon_hint)
             icon.title = title
@@ -434,10 +455,13 @@ def run_tray() -> int:
             if key:
                 env["MUSE2API_KEY"] = key
             script_path = ctrl.repo_dir / "tools" / "get_muse_cookie.py"
-            cmd = [ctrl.python_exe, str(script_path), "--base", f"http://{ctrl.host}:{ctrl.port}"]
+            base_url = f"http://{ctrl.host}:{ctrl.port}"
             popen_kwargs: dict = {"cwd": str(ctrl.repo_dir), "env": env}
             if os.name == "nt":
+                cmd = ["cmd", "/c", f'"{ctrl.python_exe}" "{script_path}" --base "{base_url}" & pause']
                 popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+            else:
+                cmd = [ctrl.python_exe, str(script_path), "--base", base_url]
             try:
                 subprocess.Popen(cmd, **popen_kwargs)
             except Exception:
@@ -445,13 +469,19 @@ def run_tray() -> int:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_restart(icon, _item=None):
+        if restarting.is_set():
+            return
+        restarting.set()
         def _worker():
-            _set_state(icon, "starting", f"MuseAPI · Đang khởi động lại ({port})…")
-            ok = ctrl.restart()
-            if ok:
-                _set_state(icon, "running", f"MuseAPI · Đang chạy (127.0.0.1:{port})")
-            else:
-                _set_state(icon, "error", "MuseAPI · Khởi động thất bại (xem log)")
+            try:
+                _set_state(icon, "starting", f"MuseAPI · Đang khởi động lại ({port})…")
+                ok = ctrl.restart()
+                if ok:
+                    _set_state(icon, "running", f"MuseAPI · Đang chạy (127.0.0.1:{port})")
+                else:
+                    _set_state(icon, "error", "MuseAPI · Khởi động thất bại (xem log)")
+            finally:
+                restarting.clear()
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_log(icon, _item=None):
@@ -490,7 +520,7 @@ def run_tray() -> int:
             _set_state(icon, "error", "MuseAPI · Khởi động thất bại (xem log)")
 
         while not stopping.wait(2.0):
-            if not ctrl.is_running():
+            if not restarting.is_set() and not ctrl.is_running():
                 _set_state(icon, "error", "MuseAPI · Server đã dừng (xem log)")
 
     try:
@@ -500,7 +530,7 @@ def run_tray() -> int:
         ctrl.stop()
         if os.name == "nt" and isinstance(mutex, int):
             try:
-                ctypes.windll.kernel32.CloseHandle(mutex)
+                _win_kernel32().CloseHandle(mutex)
             except Exception:
                 pass
     return 0
