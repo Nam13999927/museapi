@@ -88,6 +88,7 @@ class GatewayIntegrationTests(unittest.TestCase):
             yield from chunks
 
         self.patches = [
+            patch.object(app.THREAD_STORE, "_storage_path", None),
             patch.object(app, "safe_chat_stream", side_effect=fake_stream),
             patch.object(app.CFG, "api_key", "gateway-test-key"),
             patch.object(app.CFG, "tool_protocol", True),
@@ -140,7 +141,7 @@ class GatewayIntegrationTests(unittest.TestCase):
         self.assertIn("Do NOT attempt to use any cloud VM", self.calls[0]["prompt"])
 
         # Turn 2: tool_result -> matches THREAD_STORE -> delta prompt + reuse_thread_url!
-        self.queued_replies.append(["Done reading app.py."])
+        self.queued_replies.append(['```json\n{"protocol_version":2,"type":"final","message":"Done reading app.py."}\n```'])
         res2 = asyncio.run(
             _asgi_req(
                 "POST",
@@ -202,7 +203,7 @@ class GatewayIntegrationTests(unittest.TestCase):
         self.assertEqual(body1["output"][0]["type"], "custom_tool_call")
         self.assertEqual(body1["output"][0]["input"], "*** Begin Patch")
 
-        self.queued_replies.append(["Patched cleanly."])
+        self.queued_replies.append(['```json\n{"protocol_version":2,"type":"final","message":"Patched cleanly."}\n```'])
         res2 = asyncio.run(
             _asgi_req(
                 "POST",
@@ -383,7 +384,7 @@ class GatewayIntegrationTests(unittest.TestCase):
             if len(recorded_calls) == 1:
                 from engine import MuseThreadReuseError
                 raise MuseThreadReuseError("empty hydration")
-            yield "Rebuilt OK"
+            yield '```json\n{"protocol_version":2,"type":"final","message":"Rebuilt OK"}\n```'
 
         with (
             patch.object(app.CFG, "api_key", "gateway-test-key"),
@@ -454,6 +455,232 @@ class GatewayIntegrationTests(unittest.TestCase):
         self.assertEqual(seen[0]["account_id"], acc2["id"])
         self.assertEqual(seen[0]["cookies"], {"hatch_sess": "cookie-2"})
         self.assertIn("<role>full</role>", seen[0]["fallback"])
+
+    def test_codex_responses_reuses_thread_across_text_plus_multi_tool_and_large_history(self):
+        self.queued_replies.append(
+            [
+                'Checking two files.\n```tool_calls\n'
+                '[{"id":"c1","name":"exec","arguments":{"input":"cat a.py"}},'
+                '{"id":"c2","name":"exec","arguments":{"input":"cat b.py"}}]\n```'
+            ]
+        )
+        tools = [{"type": "custom", "name": "exec", "description": "Run local command"}]
+        res1 = asyncio.run(
+            _asgi_req(
+                "POST",
+                "/v1/responses",
+                {
+                    "model": "gpt-5-codex",
+                    "instructions": "Codex instructions",
+                    "input": [{"type": "message", "role": "user", "content": "Inspect files"}],
+                    "tools": tools,
+                    "stream": False,
+                },
+                {"Authorization": "Bearer gateway-test-key"},
+            )
+        )
+        self.assertEqual(res1["status"], 200)
+        body1 = json.loads(res1["body"])
+        self.assertEqual(len([x for x in body1["output"] if x["type"] == "custom_tool_call"]), 2)
+
+        # Turn 2 sends back separate message + 2 custom_tool_call items + huge tool outputs (> max_prompt_chars)
+        huge_out = "x" * 10000
+        self.queued_replies.append(['```json\n{"protocol_version":2,"type":"final","message":"All done."}\n```'])
+        with patch.object(app.CFG, "max_prompt_chars", 9000):
+            res2 = asyncio.run(
+                _asgi_req(
+                    "POST",
+                    "/v1/responses",
+                    {
+                        "model": "gpt-5-codex",
+                        "instructions": "Codex instructions",
+                        "previous_response_id": body1["id"],
+                        "input": [
+                            {"type": "message", "role": "user", "content": "Inspect files"},
+                            {"type": "message", "role": "assistant", "content": "Checking two files."},
+                            {"type": "custom_tool_call", "call_id": "c1", "name": "exec", "input": "cat a.py"},
+                            {"type": "custom_tool_call", "call_id": "c2", "name": "exec", "input": "cat b.py"},
+                            {"type": "custom_tool_call_output", "call_id": "c1", "output": huge_out},
+                            {"type": "custom_tool_call_output", "call_id": "c2", "output": "ok b"},
+                        ],
+                        "tools": tools,
+                        "stream": True,
+                    },
+                    {"Authorization": "Bearer gateway-test-key"},
+                )
+            )
+        self.assertEqual(res2["status"], 200)
+        self.assertEqual(self.calls[1]["kwargs"].get("reuse_thread_url"), "https://muse.ai/thread/thr_1")
+
+    def test_codex_responses_recovers_from_narration_only_mid_loop_reply(self):
+        # First reply: model only narrates intent without calling a tool
+        self.queued_replies.append(["Đang đọc lại toàn bộ các file liên quan để triển khai P0"])
+        # Repair nudge reply: model emits the actual tool_calls block
+        self.queued_replies.append(
+            ['```tool_calls\n[{"id":"c_next","name":"exec","arguments":{"input":"cat health.py"}}]\n```']
+        )
+        tools = [{"type": "custom", "name": "exec", "description": "Run local command"}]
+        res = asyncio.run(
+            _asgi_req(
+                "POST",
+                "/v1/responses",
+                {
+                    "model": "gpt-5-codex",
+                    "instructions": "Codex instructions",
+                    "input": [
+                        {"type": "message", "role": "user", "content": "làm p0 trước"},
+                        {"type": "custom_tool_call", "call_id": "c1", "name": "exec", "input": "ls"},
+                        {"type": "custom_tool_call_output", "call_id": "c1", "output": "health.py\napp.py"},
+                    ],
+                    "tools": tools,
+                    "stream": True,
+                },
+                {"Authorization": "Bearer gateway-test-key"},
+            )
+        )
+        self.assertEqual(res["status"], 200)
+        raw_sse = res["body"].decode("utf-8")
+        self.assertIn("custom_tool_call", raw_sse)
+        self.assertIn("cat health.py", raw_sse)
+        # Strict envelope mode holds mid-loop narration silently so only the repaired tool call is emitted
+        self.assertNotIn("Đang đọc lại toàn bộ các file liên quan để triển khai P0", raw_sse)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_tool_choice_none_does_not_trigger_narration_repair(self):
+        self.queued_replies.append(["Đang đọc lại toàn bộ các file liên quan để triển khai P0"])
+        tools = [{"type": "custom", "name": "exec", "description": "Run local command"}]
+        res = asyncio.run(
+            _asgi_req(
+                "POST",
+                "/v1/responses",
+                {
+                    "model": "gpt-5-codex",
+                    "instructions": "Codex instructions",
+                    "input": [{"type": "message", "role": "user", "content": "status?"}],
+                    "tools": tools,
+                    "tool_choice": "none",
+                    "stream": True,
+                },
+                {"Authorization": "Bearer gateway-test-key"},
+            )
+        )
+        self.assertEqual(res["status"], 200)
+        raw_sse = res["body"].decode("utf-8")
+        self.assertNotIn("custom_tool_call", raw_sse)
+        self.assertIn("Đang đọc lại toàn bộ các file liên quan để triển khai P0", raw_sse)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_codex_responses_recovers_from_bridge_refusal_reply(self):
+        refusal = (
+            "Mình hiểu bạn muốn sửa thẳng, nhưng ở chat web này mình không ghi được vào "
+            "`G:\\wireguardcustom` trên máy bạn."
+        )
+        self.queued_replies.append([refusal])
+        self.queued_replies.append([
+            '```json\n{"protocol_version":2,"type":"tool_calls","calls":[{"id":"c_recover","name":"exec","arguments":{"input":"cat Abstractions.cs"}}]}\n```'
+        ])
+        tools = [{"type": "custom", "name": "exec", "description": "Run local command"}]
+        res = asyncio.run(
+            _asgi_req(
+                "POST",
+                "/v1/responses",
+                {
+                    "model": "gpt-5-codex",
+                    "instructions": "Codex instructions",
+                    "input": [{"type": "message", "role": "user", "content": "sửa thẳng vào dự án cho tôi đi"}],
+                    "tools": tools,
+                    "stream": True,
+                },
+                {"Authorization": "Bearer gateway-test-key"},
+            )
+        )
+        self.assertEqual(res["status"], 200)
+        raw_sse = res["body"].decode("utf-8")
+        self.assertIn("custom_tool_call", raw_sse)
+        self.assertIn("cat Abstractions.cs", raw_sse)
+        # Strict envelope gate must NOT leak refusal prose to client
+        self.assertNotIn("chat web này", raw_sse)
+        self.assertNotIn("không ghi được", raw_sse)
+        self.assertEqual(len(self.calls), 2)
+
+        # When tool_choice="none", refusal-like text must NOT trigger a second call
+        self.calls.clear()
+        self.queued_replies.clear()
+        self.queued_replies.append([refusal])
+        res_none = asyncio.run(
+            _asgi_req(
+                "POST",
+                "/v1/responses",
+                {
+                    "model": "gpt-5-codex",
+                    "instructions": "Codex instructions",
+                    "input": [{"type": "message", "role": "user", "content": "sửa thẳng vào dự án cho tôi đi"}],
+                    "tools": tools,
+                    "tool_choice": "none",
+                    "stream": True,
+                },
+                {"Authorization": "Bearer gateway-test-key"},
+            )
+        )
+        self.assertEqual(res_none["status"], 200)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_persistent_refusal_invalidates_poisoned_thread_in_thread_store(self):
+        refusal = (
+            "Mình hiểu bạn muốn sửa thẳng, nhưng ở chat web này mình không ghi được vào "
+            "G:\\wireguardcustom trên máy bạn."
+        )
+        # Turn 1: initial + repair both refuse -> thread must NOT remain reusable in THREAD_STORE
+        self.queued_replies.append([refusal])
+        self.queued_replies.append([refusal])
+        tools = [{"type": "custom", "name": "exec", "description": "Run local command"}]
+        res1 = asyncio.run(
+            _asgi_req(
+                "POST",
+                "/v1/responses",
+                {
+                    "model": "gpt-5-codex",
+                    "instructions": "Codex instructions",
+                    "input": [{"type": "message", "role": "user", "content": "sửa thẳng vào dự án đi"}],
+                    "tools": tools,
+                    "stream": True,
+                },
+                {"Authorization": "Bearer gateway-test-key"},
+            )
+        )
+        self.assertEqual(res1["status"], 200)
+        self.assertIn("không ghi được", res1["body"].decode("utf-8"))
+        # Poisoned thread must be invalidated from THREAD_STORE
+        self.assertEqual(len(app.THREAD_STORE._entries), 0)
+
+        # Turn 2: next request MUST start a fresh thread (reuse_thread_url=None) with full <role>/<tools>
+        self.queued_replies.append([
+            '```json\n{"protocol_version":2,"type":"tool_calls","calls":[{"id":"c_fresh","name":"exec","arguments":{"input":"ls"}}]}\n```'
+        ])
+        res2 = asyncio.run(
+            _asgi_req(
+                "POST",
+                "/v1/responses",
+                {
+                    "model": "gpt-5-codex",
+                    "instructions": "Codex instructions",
+                    "input": [
+                        {"type": "message", "role": "user", "content": "sửa thẳng vào dự án đi"},
+                        {"type": "message", "role": "assistant", "content": refusal},
+                        {"type": "message", "role": "user", "content": "thử lại đi"},
+                    ],
+                    "tools": tools,
+                    "stream": False,
+                },
+                {"Authorization": "Bearer gateway-test-key"},
+            )
+        )
+        self.assertEqual(res2["status"], 200)
+        self.assertIsNone(self.calls[-1]["kwargs"].get("reuse_thread_url"))
+        self.assertIn("<role>", self.calls[-1]["prompt"])
+        # Prior assistant refusal carried in client history must be scrubbed from the rebuilt prompt
+        self.assertNotIn("chat web này", self.calls[-1]["prompt"])
+        self.assertEqual(json.loads(res2["body"])["output"][0]["type"], "custom_tool_call")
 
 
 if __name__ == "__main__":

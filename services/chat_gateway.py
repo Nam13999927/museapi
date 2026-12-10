@@ -9,7 +9,15 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from tool_bridge import parse_bridged_reply
+from tool_bridge import (
+    BRIDGE_REFUSAL_REPAIR_REASON,
+    ParsedToolResult,
+    looks_like_bridge_refusal,
+    looks_like_narration_without_tool,
+    new_request_id,
+    parse_bridged_reply,
+    tools_enabled,
+)
 
 _CJK_CHARS = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
 ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -98,6 +106,7 @@ class BridgedTurnContext:
     prompt_tokens: int
     est_fn: Any
     meta: dict
+    request_id: str | None = None
 
 
 def prepare_bridged_turn(
@@ -109,16 +118,24 @@ def prepare_bridged_turn(
     default_model: str = "muse-spark",
     ref_images: list[str] | None = None,
 ) -> BridgedTurnContext:
-    acc, prompt, reuse_url, fallback_prompt, sys_h, tools_h, msg_hashes = rt._select_account_and_prompt(parsed)
+    active_tools = tools_enabled(parsed.tools, parsed.tool_choice)
+    req_id = new_request_id() if active_tools else None
+    try:
+        acc, prompt, reuse_url, fallback_prompt, sys_h, tools_h, msg_hashes = rt._select_account_and_prompt(
+            parsed, request_id=req_id
+        )
+    except TypeError:
+        acc, prompt, reuse_url, fallback_prompt, sys_h, tools_h, msg_hashes = rt._select_account_and_prompt(parsed)
     if not acc:
         raise HTTPException(400, "No available account; please import cookies on the Admin page first")
     rt.log.info(
-        "%s req: model=%s msgs=%d tools=%d reuse=%s",
+        "%s req: model=%s msgs=%d tools=%d reuse=%s req_id=%s",
         parsed.protocol,
         raw_model,
         len(parsed.messages),
         len(parsed.tools),
         bool(reuse_url),
+        req_id or "-",
     )
     if not prompt.strip() and parsed.images:
         prompt = "Please analyze the attached image(s)."
@@ -149,6 +166,7 @@ def prepare_bridged_turn(
         prompt_tokens=prompt_tokens,
         est_fn=est_fn,
         meta={},
+        request_id=req_id,
     )
 
 
@@ -182,13 +200,34 @@ def execute_bridged_non_stream(rt: Any, ctx: BridgedTurnContext):
             fallback_prompt=ctx.fallback_prompt,
         )
     )
-    res = parse_bridged_reply(text, ctx.parsed.tools, tool_choice=ctx.parsed.tool_choice)
-    if res.repair_error and ctx.parsed.tools:
-        fixed = rt._make_repair_runner(
-            ctx.acc, ctx.timeout, ctx.meta, fallback_prompt=ctx.fallback_prompt
-        )(res.repair_error, [t.name for t in ctx.parsed.tools])
-        text_fixed = parse_bridged_reply(fixed, ctx.parsed.tools, tool_choice=ctx.parsed.tool_choice)
+    active_tools = tools_enabled(ctx.parsed.tools, ctx.parsed.tool_choice)
+    res = parse_bridged_reply(text, ctx.parsed.tools, tool_choice=ctx.parsed.tool_choice, request_id=ctx.request_id)
+    repair_reason = res.repair_error
+    if active_tools and not res.tool_calls:
+        if looks_like_bridge_refusal(res.text):
+            repair_reason = BRIDGE_REFUSAL_REPAIR_REASON
+        elif looks_like_narration_without_tool(res.text):
+            repair_reason = (
+                "You replied with only a progress/narration message without calling any tool. "
+                "Do NOT narrate without emitting a tool call — output ONLY a single fenced JSON action to perform that step now."
+            )
+    if repair_reason and active_tools:
+        try:
+            runner = rt._make_repair_runner(
+                ctx.acc, ctx.timeout, ctx.meta, fallback_prompt=ctx.fallback_prompt, request_id=ctx.request_id
+            )
+        except TypeError:
+            runner = rt._make_repair_runner(
+                ctx.acc, ctx.timeout, ctx.meta, fallback_prompt=ctx.fallback_prompt
+            )
+        fixed = runner(repair_reason, [t.name for t in ctx.parsed.tools])
+        text_fixed = parse_bridged_reply(
+            fixed, ctx.parsed.tools, tool_choice=ctx.parsed.tool_choice, request_id=ctx.request_id
+        )
         if text_fixed.tool_calls or not text_fixed.repair_error:
             res = text_fixed
+            text = fixed
+        elif text_fixed.text:
+            res = ParsedToolResult(tool_calls=None, text=text_fixed.text, repair_error=text_fixed.repair_error)
             text = fixed
     return text, res

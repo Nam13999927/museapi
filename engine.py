@@ -332,8 +332,8 @@ def _open_public_ref_image(url: str):
 
 
 class MuseEngine:
-    _STREAM_SETTLE_POLLS = 10
-    _STREAM_SETTLE_UNCLOSED_POLLS = 35
+    _STREAM_SETTLE_POLLS = 20
+    _STREAM_SETTLE_UNCLOSED_POLLS = 60
     _STREAM_ACTIVE_STALL_POLLS = 300
 
     def __init__(self, cfg):
@@ -1767,6 +1767,8 @@ class MuseEngine:
         first_token_deadline = min(deadline, t_sent + 40.0)
         sent, last, stable = "", None, 0
         got_first = False
+        stop_seen = False
+        polls = 0
         TAIL_HOLD = 8
 
         def _safe_target(cur_text: str, active: bool) -> str:
@@ -1780,6 +1782,52 @@ class MuseEngine:
             while i < lim and a[i] == b[i]:
                 i += 1
             return i
+
+        def _extract_delta(already_sent: str, next_text: str) -> str:
+            if not next_text:
+                return ""
+            if not already_sent:
+                return next_text
+            if next_text.startswith(already_sent):
+                return next_text[len(already_sent):]
+            # Anchor on the tail of already_sent (allowing a small trim if the very
+            # last few chars reformatted) so earlier markdown/DOM shifts never
+            # duplicate the suffix or stall streaming.
+            for trim in (0, 4, 8, 16):
+                base_end = len(already_sent) - trim
+                if base_end <= 0:
+                    break
+                tail = already_sent[base_end:]
+                for anchor_len in (48, 24, 12):
+                    if base_end < anchor_len:
+                        continue
+                    anchor = already_sent[base_end - anchor_len : base_end]
+                    idx = next_text.rfind(anchor)
+                    if idx == -1:
+                        continue
+                    if anchor_len == 12 and idx + anchor_len < max(0, base_end - 256):
+                        continue
+                    after_anchor = next_text[idx + anchor_len:]
+                    if trim == 0:
+                        return after_anchor
+                    lcp = _lcp_len(tail, after_anchor)
+                    skip = max(lcp, trim)
+                    return after_anchor[skip:] if len(after_anchor) > skip else ""
+            if len(next_text) > len(already_sent) and _lcp_len(already_sent, next_text) >= max(1, len(already_sent) // 2):
+                return next_text[len(already_sent):]
+            return ""
+
+        def _is_dangling(text: str, saw_stop_button: bool = False) -> bool:
+            stripped = text.rstrip()
+            if not stripped:
+                return False
+            if stripped.count("```") % 2 == 1:
+                return True
+            if stripped.endswith(("—", "–", ":", ",", ";", "-", "(", "[", "{", "/", "\\", "```tool_calls", "```json")):
+                return True
+            # When the Stop button was never observed, be extra conservative on
+            # replies ending mid-word/sentence without terminal punctuation.
+            return (not saw_stop_button) and stripped[-1].isalnum()
 
         while time.time() < first_token_deadline:
             if stop_event is not None and stop_event.is_set():
@@ -1816,6 +1864,8 @@ class MuseEngine:
                 continue
 
             got_first = True
+            if has_stop:
+                stop_seen = True
             last = cur
             stable = 0
             target = _safe_target(cur, has_stop)
@@ -1831,39 +1881,34 @@ class MuseEngine:
             if stop_event is not None and stop_event.is_set():
                 return
             time.sleep(0.06)
+            polls += 1
             snap = self._poll_chat_rich()
             cur, has_stop = snap["txt"], snap["stop"]
+            if has_stop:
+                stop_seen = True
             if not cur:
                 continue
 
             target = _safe_target(cur, has_stop)
             if cur != last:
-                if target.startswith(sent):
-                    delta = target[len(sent):]
-                    if delta:
-                        sent = target
-                        yield delta
-                elif len(target) > len(sent):
-                    if not sent or _lcp_len(sent, target) >= max(1, len(sent) // 2):
-                        delta = target[len(sent):]
-                        if delta:
-                            sent = target
-                            yield delta
+                delta = _extract_delta(sent, target)
+                if delta:
+                    sent = target
+                    yield delta
                 last, stable = cur, 0
             else:
                 stable += 1
-                stripped_cur = cur.rstrip()
-                unclosed_or_dangling = (
-                    (stripped_cur.count("```") % 2 == 1)
-                    or stripped_cur.endswith(("—", ":", "```tool_calls", "```json"))
-                )
-                settle_limit = self._STREAM_SETTLE_UNCLOSED_POLLS if unclosed_or_dangling else self._STREAM_SETTLE_POLLS
+                dangling = _is_dangling(cur, saw_stop_button=stop_seen)
+                settle_limit = self._STREAM_SETTLE_UNCLOSED_POLLS if dangling else self._STREAM_SETTLE_POLLS
                 if (not has_stop and stable >= settle_limit) or (has_stop and stable >= self._STREAM_ACTIVE_STALL_POLLS):
-                    if cur.startswith(sent) and len(cur) > len(sent):
-                        yield cur[len(sent):]
-                    elif len(cur) > len(sent):
-                        if not sent or _lcp_len(sent, cur) >= max(1, len(sent) // 2):
-                            yield cur[len(sent):]
+                    delta = _extract_delta(sent, cur)
+                    if delta:
+                        yield delta
+                    reason = "active_stall" if has_stop else ("settled_dangling" if dangling else "settled")
+                    logging.getLogger("muse2api").info(
+                        "chat stream done: reason=%s stop_seen=%s polls=%d len=%d elapsed=%.1fs",
+                        reason, stop_seen, polls, len(cur), time.time() - t_sent,
+                    )
                     return
 
         raise MuseGenerationError("Timed out waiting for the assistant's reply")

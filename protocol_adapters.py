@@ -7,13 +7,17 @@ from typing import Any, Callable, Iterable
 
 from services.chat_gateway import estimate_tokens
 from tool_bridge import (
+    BRIDGE_REFUSAL_REPAIR_REASON,
     CanonicalMessage,
     CanonicalTool,
     CanonicalToolCall,
     ParsedToolResult,
     StreamPrefixGate,
+    looks_like_bridge_refusal,
+    looks_like_narration_without_tool,
     normalize_tools,
     parse_bridged_reply,
+    tools_enabled,
 )
 
 MAX_CHAT_IMAGES = 4
@@ -463,23 +467,59 @@ def _consume_with_gate(
     tools: list[CanonicalTool],
     tool_choice: Any,
     repair_runner: Callable[[str, list[str]], str] | None,
+    *,
+    request_id: str | None = None,
 ):
     """Generator yielding safe live text strings and returning final (ParsedToolResult, raw_total_text)."""
-    gate = StreamPrefixGate(tools_active=bool(tools))
+    active_tools = tools_enabled(tools, tool_choice)
+    strict = bool(active_tools and request_id)
+    gate = StreamPrefixGate(tools_active=active_tools, strict_envelope=strict, request_id=request_id)
     raw_parts: list[str] = []
+    emitted_parts: list[str] = []
     for chunk in raw_chunks:
         raw_parts.append(chunk)
         for piece in gate.feed(chunk):
+            emitted_parts.append(piece)
             yield ("text", piece)
 
-    tail, parsed = gate.finalize(tools, tool_choice=tool_choice)
-    if parsed.repair_error and repair_runner is not None and tools:
-        repaired_raw = repair_runner(parsed.repair_error, [t.name for t in tools])
+    emitted_any = bool(emitted_parts)
+    tail, parsed = gate.finalize(tools, tool_choice=tool_choice, request_id=request_id)
+    repair_reason = parsed.repair_error
+    narration_nudge = False
+    if active_tools and not parsed.tool_calls:
+        if looks_like_bridge_refusal(parsed.text):
+            narration_nudge = not strict
+            repair_reason = BRIDGE_REFUSAL_REPAIR_REASON
+        elif looks_like_narration_without_tool(parsed.text):
+            narration_nudge = not strict
+            repair_reason = (
+                "You replied with only a progress/narration message without calling any tool. "
+                "Do NOT narrate without emitting a tool call — output ONLY a single fenced JSON action to perform that step now."
+            )
+    if repair_reason and repair_runner is not None and active_tools:
+        repaired_raw = repair_runner(repair_reason, [t.name for t in tools])
         raw_parts.append(repaired_raw)
-        repaired = parse_bridged_reply(repaired_raw, tools, tool_choice=tool_choice)
+        repaired = parse_bridged_reply(repaired_raw, tools, tool_choice=tool_choice, request_id=request_id)
         if repaired.tool_calls or not repaired.repair_error:
             parsed = repaired
-            tail = []
+            if not narration_nudge:
+                tail = []
+            if not parsed.tool_calls and parsed.text and not tail:
+                if not emitted_any:
+                    tail = [parsed.text]
+                else:
+                    already = "".join(emitted_parts)
+                    if parsed.text != already:
+                        sep = "\n\n" if already and not already.endswith("\n") else ""
+                        tail = [sep + parsed.text]
+                        parsed = ParsedToolResult(tool_calls=None, text=already + sep + parsed.text, repair_error=None)
+        elif strict and not emitted_any and not tail:
+            fallback_txt = (repaired.text or parsed.text or "").strip()
+            if fallback_txt:
+                parsed = ParsedToolResult(tool_calls=None, text=fallback_txt, repair_error=repaired.repair_error)
+                tail = [fallback_txt]
+    elif strict and parsed.repair_error and not emitted_any and not tail and parsed.text:
+        tail = [parsed.text]
     for piece in tail:
         yield ("text", piece)
     yield ("done", (parsed, "".join(raw_parts)))
@@ -528,6 +568,8 @@ def iter_anthropic_sse(
     estimate_fn: Callable[[str | None], int],
     repair_runner: Callable[[str, list[str]], str] | None = None,
     result_out: dict | None = None,
+    *,
+    request_id: str | None = None,
 ):
     yield _sse_named(
         "message_start",
@@ -548,10 +590,11 @@ def iter_anthropic_sse(
 
     block_idx = 0
     text_block_open = False
+    streamed_text_parts: list[str] = []
     parsed: ParsedToolResult | None = None
     raw_total = ""
 
-    for kind, payload in _consume_with_gate(raw_chunks, tools, tool_choice, repair_runner):
+    for kind, payload in _consume_with_gate(raw_chunks, tools, tool_choice, repair_runner, request_id=request_id):
         if kind == "text":
             if not text_block_open:
                 yield _sse_named(
@@ -559,6 +602,7 @@ def iter_anthropic_sse(
                     {"type": "content_block_start", "index": block_idx, "content_block": {"type": "text", "text": ""}},
                 )
                 text_block_open = True
+            streamed_text_parts.append(payload)
             yield _sse_named(
                 "content_block_delta",
                 {"type": "content_block_delta", "index": block_idx, "delta": {"type": "text_delta", "text": payload}},
@@ -602,7 +646,14 @@ def iter_anthropic_sse(
         stop_reason = "end_turn"
 
     if result_out is not None:
-        result_out["parsed"] = parsed or ParsedToolResult(None, "")
+        streamed_text = "".join(streamed_text_parts)
+        if parsed is not None:
+            if text_block_open and parsed.tool_calls and not parsed.text and streamed_text:
+                result_out["parsed"] = ParsedToolResult(tool_calls=parsed.tool_calls, text=streamed_text)
+            else:
+                result_out["parsed"] = parsed
+        else:
+            result_out["parsed"] = ParsedToolResult(None, streamed_text)
     out_tokens = estimate_fn(raw_total)
     yield _sse_named(
         "message_delta",
@@ -690,6 +741,8 @@ def iter_responses_sse(
     estimate_fn: Callable[[str | None], int],
     repair_runner: Callable[[str, list[str]], str] | None = None,
     result_out: dict | None = None,
+    *,
+    request_id: str | None = None,
 ):
     yield _sse_named(
         "response.created",
@@ -702,7 +755,7 @@ def iter_responses_sse(
     parsed: ParsedToolResult | None = None
     raw_total = ""
 
-    for kind, payload in _consume_with_gate(raw_chunks, tools, tool_choice, repair_runner):
+    for kind, payload in _consume_with_gate(raw_chunks, tools, tool_choice, repair_runner, request_id=request_id):
         if kind == "text":
             if not msg_open:
                 yield _sse_named(
@@ -782,7 +835,14 @@ def iter_responses_sse(
                 )
             out_idx += 1
 
-    final_res = parsed or ParsedToolResult(None, "".join(full_text_parts))
+    streamed_text = "".join(full_text_parts)
+    if parsed is not None:
+        if msg_open and parsed.tool_calls and not parsed.text and streamed_text:
+            final_res = ParsedToolResult(tool_calls=parsed.tool_calls, text=streamed_text)
+        else:
+            final_res = parsed
+    else:
+        final_res = ParsedToolResult(None, streamed_text)
     if result_out is not None:
         result_out["parsed"] = final_res
     out_tokens = estimate_fn(raw_total)
@@ -862,6 +922,8 @@ def iter_openai_chat_sse(
     estimate_fn: Callable[[str | None], int],
     repair_runner: Callable[[str, list[str]], str] | None = None,
     result_out: dict | None = None,
+    *,
+    request_id: str | None = None,
 ):
     yield _sse_data(
         {
@@ -875,8 +937,10 @@ def iter_openai_chat_sse(
 
     parsed: ParsedToolResult | None = None
     raw_total = ""
-    for kind, payload in _consume_with_gate(raw_chunks, tools, tool_choice, repair_runner):
+    streamed_text_parts: list[str] = []
+    for kind, payload in _consume_with_gate(raw_chunks, tools, tool_choice, repair_runner, request_id=request_id):
         if kind == "text":
+            streamed_text_parts.append(payload)
             yield _sse_data(
                 {
                     "id": cid,
@@ -903,7 +967,14 @@ def iter_openai_chat_sse(
         yield _sse_data({"id": cid, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
 
     if result_out is not None:
-        result_out["parsed"] = parsed or ParsedToolResult(None, "")
+        streamed_text = "".join(streamed_text_parts)
+        if parsed is not None:
+            if streamed_text and parsed.tool_calls and not parsed.text:
+                result_out["parsed"] = ParsedToolResult(tool_calls=parsed.tool_calls, text=streamed_text)
+            else:
+                result_out["parsed"] = parsed
+        else:
+            result_out["parsed"] = ParsedToolResult(None, streamed_text)
 
     if want_usage:
         out_tokens = estimate_fn(raw_total)

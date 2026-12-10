@@ -56,7 +56,13 @@ def create_router(rt) -> tuple[APIRouter, dict]:
                     try:
                         raw_out: list[str] = []
                         repair = (
-                            rt._make_repair_runner(ctx.acc, ctx.timeout, ctx.meta, fallback_prompt=ctx.fallback_prompt)
+                            rt._make_repair_runner(
+                                ctx.acc,
+                                ctx.timeout,
+                                ctx.meta,
+                                fallback_prompt=ctx.fallback_prompt,
+                                request_id=ctx.request_id,
+                            )
                             if parsed.tools
                             else None
                         )
@@ -71,12 +77,19 @@ def create_router(rt) -> tuple[APIRouter, dict]:
                             ctx.est_fn,
                             repair_runner=repair,
                             result_out=result_out,
+                            request_id=ctx.request_id,
                         )
                         final_parsed = result_out.get("parsed") or parse_bridged_reply(
-                            "".join(raw_out), parsed.tools, tool_choice=parsed.tool_choice
+                            "".join(raw_out), parsed.tools, tool_choice=parsed.tool_choice, request_id=ctx.request_id
                         )
                         rt._record_thread_turn(
-                            ctx.acc_id, ctx.meta, ctx.sys_h, ctx.tools_h, ctx.msg_hashes, final_parsed
+                            ctx.acc_id,
+                            ctx.meta,
+                            ctx.sys_h,
+                            ctx.tools_h,
+                            ctx.msg_hashes,
+                            final_parsed,
+                            tools_active=bool(ctx.request_id),
                         )
                     except rt.MuseAuthError as exc:
                         yield sse_event("error", {"type": "error", "error": {"type": "authentication_error", "message": str(exc)}})
@@ -99,7 +112,15 @@ def create_router(rt) -> tuple[APIRouter, dict]:
             except rt.MuseGenerationError as exc:
                 raise HTTPException(502, str(exc))
 
-            rt._record_thread_turn(ctx.acc_id, ctx.meta, ctx.sys_h, ctx.tools_h, ctx.msg_hashes, parsed_res)
+            rt._record_thread_turn(
+                ctx.acc_id,
+                ctx.meta,
+                ctx.sys_h,
+                ctx.tools_h,
+                ctx.msg_hashes,
+                parsed_res,
+                tools_active=bool(ctx.request_id),
+            )
             out_tokens = ctx.est_fn(raw_text)
             if response is not None:
                 response.headers.update(usage_headers(rt.CFG))

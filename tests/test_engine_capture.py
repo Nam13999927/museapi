@@ -78,7 +78,7 @@ class EngineCaptureTests(unittest.TestCase):
                 {"cnt": 1, "total": 1, "txt": "old reply", "md": "old reply", "msgId": "m_old", "stop": True, "pageIssue": ""},
                 # new assistant message arrives
                 {"cnt": 2, "total": 2, "txt": "new ", "md": "new ", "msgId": "m_new", "stop": True, "pageIssue": ""},
-                *[{"cnt": 2, "total": 2, "txt": "new reply", "md": "new reply", "msgId": "m_new", "stop": False, "pageIssue": ""}] * 12,
+                *[{"cnt": 2, "total": 2, "txt": "new reply", "md": "new reply", "msgId": "m_new", "stop": False, "pageIssue": ""}] * 65,
             ]
         )
         e.page = page
@@ -105,7 +105,7 @@ class EngineCaptureTests(unittest.TestCase):
         # Followup stream sends directly on open page
         page.responses = [
             {"cnt": 2, "total": 2, "txt": "new reply", "md": "new reply", "msgId": "m_new", "stop": False, "pageIssue": ""},
-            *[{"cnt": 3, "total": 3, "txt": "repaired", "md": "repaired", "msgId": "m_fix", "stop": False, "pageIssue": ""}] * 12,
+            *[{"cnt": 3, "total": 3, "txt": "repaired", "md": "repaired", "msgId": "m_fix", "stop": False, "pageIssue": ""}] * 65,
         ]
         with patch.object(e, "_send") as mock_send2:
             with patch("engine.time.sleep"):
@@ -129,7 +129,7 @@ class EngineCaptureTests(unittest.TestCase):
                 # new user bubble landed (userCnt=2), but assistant bubble still sits above it (afterLastUser=False) -> must reject
                 {"cnt": 1, "total": 1, "userCnt": 2, "afterLastUser": False, "txt": "Đã mở YouTube rồi nhé.", "md": "Đã mở YouTube rồi nhé.", "msgId": "", "stop": True, "pageIssue": ""},
                 # fresh assistant reply arrives below new user bubble
-                *[{"cnt": 2, "total": 2, "userCnt": 2, "afterLastUser": True, "txt": "Fresh answer", "md": "Fresh answer", "msgId": "m_new", "stop": False, "pageIssue": ""}] * 13,
+                *[{"cnt": 2, "total": 2, "userCnt": 2, "afterLastUser": True, "txt": "Fresh answer", "md": "Fresh answer", "msgId": "m_new", "stop": False, "pageIssue": ""}] * 65,
             ]
         )
         # Override _FakePage.js so window.location.href does not short-circuit _navigate_thread
@@ -167,7 +167,7 @@ class EngineCaptureTests(unittest.TestCase):
                 {"cnt": 0, "total": 0, "userCnt": 0, "afterLastUser": False, "txt": "", "md": "", "msgId": "", "stop": False, "pageIssue": ""},
                 # streaming with active stop button: prefix reformatted mid-stream (`TO` -> `TOOLS.md`)
                 {"cnt": 1, "total": 1, "userCnt": 1, "afterLastUser": True, "txt": "Files:\n- `TO`TAILHOLD", "md": "Files:\n- `TO`TAILHOLD", "msgId": "m1", "stop": True, "pageIssue": ""},
-                *[{"cnt": 1, "total": 1, "userCnt": 1, "afterLastUser": True, "txt": "Files:\n- `TOOLS.md`\n- `app.py`", "md": "Files:\n- `TOOLS.md`\n- `app.py`", "msgId": "m1", "stop": False, "pageIssue": ""}] * 12,
+                *[{"cnt": 1, "total": 1, "userCnt": 1, "afterLastUser": True, "txt": "Files:\n- `TOOLS.md`\n- `app.py`", "md": "Files:\n- `TOOLS.md`\n- `app.py`", "msgId": "m1", "stop": False, "pageIssue": ""}] * 25,
             ]
         )
         e.page = page
@@ -219,7 +219,7 @@ class EngineCaptureTests(unittest.TestCase):
                 {"cnt": 5, "total": 5, "userCnt": 5, "userMsgId": "u_5", "userSig": "3:old:old", "afterLastUser": True, "txt": "old reply", "md": "old reply", "msgId": "m_5", "stop": False, "pageIssue": ""},
                 # after send: virtualized list dropped top user bubble so userCnt is STILL 5,
                 # but userMsgId changed to u_6 and msgId changed to m_6
-                *[{"cnt": 5, "total": 5, "userCnt": 5, "userMsgId": "u_6", "userSig": "10:new prompt:new prompt", "afterLastUser": True, "txt": "virtualized reply", "md": "virtualized reply", "msgId": "m_6", "stop": False, "pageIssue": ""}] * 12,
+                *[{"cnt": 5, "total": 5, "userCnt": 5, "userMsgId": "u_6", "userSig": "10:new prompt:new prompt", "afterLastUser": True, "txt": "virtualized reply", "md": "virtualized reply", "msgId": "m_6", "stop": False, "pageIssue": ""}] * 65,
             ]
         )
         e.page = page
@@ -250,7 +250,7 @@ class EngineCaptureTests(unittest.TestCase):
                 partial,
                 partial,
                 partial,
-                *[rest] * 12,
+                *[rest] * 25,
             ]
         )
         e.page = page
@@ -260,6 +260,94 @@ class EngineCaptureTests(unittest.TestCase):
                     with patch("engine.time.sleep"):
                         out = "".join(e.chat_stream({"hatch_sess": "x"}, "hi", timeout=60))
         self.assertEqual(out, "Opening — done!")
+
+    def test_stream_does_not_cutoff_mid_sentence_on_pause_without_stop_button(self):
+        e = eng_mod.MuseEngine(Config())
+        partial_txt = (
+            "UI (tự làm, dễ)\n  + WireGuard.dll\n= 1 app VPN hoàn chỉnh\n\n"
+            "Bạn không cần, và không nên, làm đường"
+        )
+        full_txt = partial_txt + " truyền / giao thức gì hết."
+        partial = {"cnt": 1, "total": 1, "userCnt": 1, "afterLastUser": True, "txt": partial_txt, "md": partial_txt, "msgId": "m_1", "stop": False, "pageIssue": ""}
+        rest = {"cnt": 1, "total": 1, "userCnt": 1, "afterLastUser": True, "txt": full_txt, "md": full_txt, "msgId": "m_1", "stop": False, "pageIssue": ""}
+        page = _FakePage(
+            [
+                {"cnt": 0, "total": 0, "userCnt": 0, "afterLastUser": False, "txt": "", "md": "", "msgId": "", "stop": False, "pageIssue": ""},
+                # 25 identical polls (~1.5s pause) mid-sentence before the rest arrives
+                *[partial] * 25,
+                *[rest] * 70,
+            ]
+        )
+        e.page = page
+        with patch.object(e, "ensure_page", return_value=page):
+            with patch.object(e, "reset_thread"):
+                with patch.object(e, "_send", return_value="clicked"):
+                    with patch("engine.time.sleep"):
+                        out = "".join(e.chat_stream({"hatch_sess": "x"}, "hi", timeout=60))
+        self.assertEqual(out, full_txt)
+
+    def test_stream_continues_after_early_markdown_reformat_in_prefix(self):
+        e = eng_mod.MuseEngine(Config())
+        part1 = (
+            "```\nUI (tự làm, dễ)\n  + Service glue\n```\n"
+            + ("Đoạn giải thích chi tiết rất dài. " * 6)
+            + "Bạn không cần, và không nên, làm đường"
+        )
+        # Earlier code block gains language tag `text` -> shifts prefix before len(sent)//2
+        part2 = (
+            "```text\nUI (tự làm, dễ)\n  + Service glue\n```\n"
+            + ("Đoạn giải thích chi tiết rất dài. " * 6)
+            + "Bạn không cần, và không nên, làm đường truyền / giao thức gì hết."
+        )
+        page = _FakePage(
+            [
+                {"cnt": 0, "total": 0, "userCnt": 0, "afterLastUser": False, "txt": "", "md": "", "msgId": "", "stop": False, "pageIssue": ""},
+                {"cnt": 1, "total": 1, "userCnt": 1, "afterLastUser": True, "txt": part1, "md": part1, "msgId": "m_1", "stop": True, "pageIssue": ""},
+                *[{"cnt": 1, "total": 1, "userCnt": 1, "afterLastUser": True, "txt": part2, "md": part2, "msgId": "m_1", "stop": False, "pageIssue": ""}] * 70,
+            ]
+        )
+        e.page = page
+        with patch.object(e, "ensure_page", return_value=page):
+            with patch.object(e, "reset_thread"):
+                with patch.object(e, "_send", return_value="clicked"):
+                    with patch("engine.time.sleep"):
+                        out = "".join(e.chat_stream({"hatch_sess": "x"}, "hi", timeout=60))
+        self.assertTrue(out.endswith("Bạn không cần, và không nên, làm đường truyền / giao thức gì hết."))
+        self.assertEqual(out.count("UI (tự làm, dễ)"), 1)
+
+    def test_stream_does_not_duplicate_suffix_when_earlier_text_expands_then_shrinks(self):
+        e = eng_mod.MuseEngine(Config())
+        tail_block = (
+            "\n\nLàm P0 trước: nới HealthWorker + backoff + last-good endpoint\n"
+            "Thiết kế P2+P3: AmneziaWG + server riêng\n"
+            "Viết plan này thành file kế hoạch chi tiết nhé?"
+        )
+        prefix_1 = ("Nội dung phân tích ban đầu. " * 20) + "Thứ tự mình đề xuất: P0 ngay, rồi P1, rồi server riêng,"
+        prefix_2 = prefix_1 + " bước tiếp theo bạn muốn đi hướng"  # +33 chars above tail
+        prefix_3 = prefix_2 + " nào trước tiên?"  # +16 chars above tail
+        prefix_4 = prefix_1 + " chọn bước tiếp theo:"  # shrinks slightly on final render
+        page = _FakePage(
+            [
+                {"cnt": 0, "total": 0, "userCnt": 0, "afterLastUser": False, "txt": "", "md": "", "msgId": "", "stop": False, "pageIssue": ""},
+                {"cnt": 1, "total": 1, "userCnt": 1, "afterLastUser": True, "txt": prefix_1 + tail_block, "md": prefix_1 + tail_block, "msgId": "m_1", "stop": True, "pageIssue": ""},
+                {"cnt": 1, "total": 1, "userCnt": 1, "afterLastUser": True, "txt": prefix_2 + tail_block, "md": prefix_2 + tail_block, "msgId": "m_1", "stop": True, "pageIssue": ""},
+                {"cnt": 1, "total": 1, "userCnt": 1, "afterLastUser": True, "txt": prefix_3 + tail_block, "md": prefix_3 + tail_block, "msgId": "m_1", "stop": True, "pageIssue": ""},
+                *[{"cnt": 1, "total": 1, "userCnt": 1, "afterLastUser": True, "txt": prefix_4 + tail_block, "md": prefix_4 + tail_block, "msgId": "m_1", "stop": False, "pageIssue": ""}] * 25,
+            ]
+        )
+        e.page = page
+        with patch.object(e, "ensure_page", return_value=page):
+            with patch.object(e, "reset_thread"):
+                with patch.object(e, "_send", return_value="clicked"):
+                    with patch("engine.time.sleep"):
+                        out = "".join(e.chat_stream({"hatch_sess": "x"}, "plan", timeout=60))
+        self.assertEqual(out.count("kế hoạch chi ti"), 1)
+        self.assertTrue(out.endswith("Viết plan này thành file kế hoạch chi tiết nhé?"))
+
+    def test_dom_capture_js_filters_suggestion_chips_and_ui_buttons(self):
+        self.assertIn("isIgnoredUiNode", eng_mod._DOM_CAPTURE_JS)
+        self.assertIn("follow[-_]?up", eng_mod._DOM_CAPTURE_JS)
+        self.assertIn("tabindex", eng_mod._DOM_CAPTURE_JS)
 
 
 if __name__ == "__main__":

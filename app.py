@@ -64,6 +64,7 @@ from tool_bridge import (
     build_bridged_prompt,
     build_delta_prompt,
     build_repair_prompt,
+    looks_like_bridge_refusal,
 )
 from auto_login import (
     AccountAuthStore,
@@ -152,7 +153,7 @@ async def _lifespan(_app: FastAPI):
 
 
 CFG.ensure_dirs()
-app = FastAPI(title="museapi", version="1.7.1", lifespan=_lifespan)
+app = FastAPI(title="museapi", version="1.7.2", lifespan=_lifespan)
 
 # Cookie 助手脚本从 muse.ai 页面发起导入请求，需要放行该来源；
 # 浏览器扩展从 chrome-extension:// 发起，也一并放行。
@@ -679,17 +680,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 finally:
                     if slot_acquired:
                         GEN_LOCK.release()
-                    try:
-                        q.put_nowait(("done", None))
-                    except queue.Full:
-                        try:
-                            q.get_nowait()
-                        except queue.Empty:
-                            pass
-                        try:
-                            q.put_nowait(("done", None))
-                        except queue.Full:
-                            pass
+                    _put_safe(("done", None))
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -706,7 +697,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         stop_event.set()
 
 
-THREAD_STORE = ThreadStateStore(max_turns=CFG.max_thread_turns)
+THREAD_STORE = ThreadStateStore(max_turns=CFG.max_thread_turns, storage_path=CFG.threads_file)
 
 
 def _call_chat_stream(cookies: dict, prompt: str, expires: dict | None,
@@ -728,35 +719,45 @@ def _call_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         return safe_chat_stream(cookies, prompt, expires, timeout, account_id=account_id)
 
 
-def _select_account_and_prompt(parsed):
-    """Apply compaction + delta-turn ThreadStateStore lookup, returning (acc, prompt, reuse_url, full_prompt, sys_h, tools_h, msg_hashes)."""
+def _select_account_and_prompt(parsed, *, request_id: str | None = None):
+    """Apply delta-turn ThreadStateStore lookup on raw history, falling back to compacted full prompt."""
     compacted = compact_messages(parsed.messages, max_chars=CFG.max_prompt_chars)
     sys_h = hash_text(parsed.system_text)
     tools_h = hash_tools(parsed.tools)
-    msg_hashes = [hash_message(m) for m in compacted]
-    full_prompt = build_bridged_prompt(parsed.system_text, compacted, parsed.tools, parsed.tool_choice)
+    raw_msg_hashes = [hash_message(m) for m in parsed.messages]
+    full_prompt = build_bridged_prompt(
+        parsed.system_text, compacted, parsed.tools, parsed.tool_choice, request_id=request_id
+    )
 
     matched = THREAD_STORE.match(
-        sys_h, tools_h, msg_hashes, previous_response_id=parsed.previous_response_id
+        sys_h, tools_h, raw_msg_hashes, previous_response_id=parsed.previous_response_id
     )
     if matched:
         entry, delta_idx = matched
         acc = store.get_account(entry.account_id)
         if acc and acc.get("enabled", True) and acc.get("cookies"):
-            prompt = build_delta_prompt(compacted[delta_idx:], parsed.tools, parsed.tool_choice)
-            return acc, prompt, entry.thread_url, full_prompt, sys_h, tools_h, msg_hashes
+            delta_msgs = compact_messages(parsed.messages[delta_idx:], max_chars=CFG.max_prompt_chars)
+            prompt = build_delta_prompt(delta_msgs, parsed.tools, parsed.tool_choice, request_id=request_id)
+            return acc, prompt, entry.thread_url, full_prompt, sys_h, tools_h, raw_msg_hashes
 
     with ACCOUNT_POOL.cond:
         busy_snapshot = set(ACCOUNT_POOL.busy_accounts)
     acc = store.pick_account(rotate=True, exclude_ids=busy_snapshot)
     if acc is None:
         acc = store.pick_account(rotate=True)
-    return acc, full_prompt, None, full_prompt, sys_h, tools_h, msg_hashes
+    return acc, full_prompt, None, full_prompt, sys_h, tools_h, raw_msg_hashes
 
 
-def _make_repair_runner(acc: dict, timeout: int, meta: dict, fallback_prompt: str | None = None):
+def _make_repair_runner(
+    acc: dict,
+    timeout: int,
+    meta: dict,
+    fallback_prompt: str | None = None,
+    *,
+    request_id: str | None = None,
+):
     def _runner(err_reason: str, allowed_names: list[str]) -> str:
-        repair_prompt = build_repair_prompt(err_reason, allowed_names)
+        repair_prompt = build_repair_prompt(err_reason, allowed_names, request_id=request_id)
         reuse_url = meta.get("thread_url")
         target_id = meta.get("account_id") or acc["id"]
         target_acc = store.get_account(target_id) or acc
@@ -773,23 +774,41 @@ def _make_repair_runner(acc: dict, timeout: int, meta: dict, fallback_prompt: st
 
 
 def _record_thread_turn(acc_id: str, meta: dict, sys_h: str, tools_h: str,
-                        msg_hashes: list[str], parsed_result, response_id: str | None = None):
+                        msg_hashes: list[str], parsed_result, response_id: str | None = None,
+                        protocol: str | None = None, *, tools_active: bool = False):
     if meta.get("prompt_complete") is False:
         return
     t_url = meta.get("thread_url") or ""
     if not t_url:
         return
-    asst_msg = CanonicalMessage(
-        role="assistant",
-        text=parsed_result.text or "",
-        tool_calls=parsed_result.tool_calls or [],
-    )
+    eff_acc_id = meta.get("account_id") or acc_id
+    if tools_active and not parsed_result.tool_calls and looks_like_bridge_refusal(parsed_result.text):
+        log.warning("Invalidating poisoned Muse thread %s on account %s after persistent bridge refusal", t_url, eff_acc_id)
+        THREAD_STORE.invalidate(eff_acc_id, t_url)
+        return
+    is_responses = protocol == "openai_responses" or bool(response_id)
+    if is_responses:
+        asst_msgs: list[CanonicalMessage] = []
+        if parsed_result.text:
+            asst_msgs.append(CanonicalMessage(role="assistant", text=parsed_result.text))
+        for tc in (parsed_result.tool_calls or []):
+            asst_msgs.append(CanonicalMessage(role="assistant", tool_calls=[tc]))
+        if not asst_msgs:
+            asst_msgs.append(CanonicalMessage(role="assistant", text=""))
+        recorded_hashes = [*msg_hashes, *(hash_message(m) for m in asst_msgs)]
+    else:
+        asst_msg = CanonicalMessage(
+            role="assistant",
+            text=parsed_result.text or "",
+            tool_calls=parsed_result.tool_calls or [],
+        )
+        recorded_hashes = [*msg_hashes, hash_message(asst_msg)]
     THREAD_STORE.record(
-        meta.get("account_id") or acc_id,
+        eff_acc_id,
         t_url,
         sys_h,
         tools_h,
-        [*msg_hashes, hash_message(asst_msg)],
+        recorded_hashes,
         response_id=response_id,
     )
 

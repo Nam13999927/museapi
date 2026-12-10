@@ -5,6 +5,8 @@ from collections import OrderedDict
 from dataclasses import dataclass, replace
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
 import threading
 import time
@@ -53,13 +55,89 @@ class ThreadEntry:
 
 
 class ThreadStateStore:
-    def __init__(self, max_entries: int = 64, max_turns: int = 18, ttl_seconds: float = 1800.0):
+    def __init__(
+        self,
+        max_entries: int = 64,
+        max_turns: int = 18,
+        ttl_seconds: float = 1800.0,
+        storage_path: str | Path | None = None,
+    ):
         self.max_entries = max_entries
         self.max_turns = max_turns
         self.ttl_seconds = ttl_seconds
+        self._storage_path: Path | None = Path(storage_path) if storage_path else None
         self._lock = threading.Lock()
         self._entries: OrderedDict[tuple[str, str], ThreadEntry] = OrderedDict()
         self._response_index: dict[str, tuple[str, str]] = {}
+        if self._storage_path is not None:
+            with self._lock:
+                self._load_locked()
+
+    def _load_locked(self) -> None:
+        if self._storage_path is None or not self._storage_path.is_file():
+            return
+        try:
+            raw = json.loads(self._storage_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(raw, dict):
+            return
+        for item in raw.get("entries") or []:
+            if not isinstance(item, dict):
+                continue
+            acc_id = str(item.get("account_id") or "")
+            thread_url = str(item.get("thread_url") or "")
+            if not acc_id or not thread_url:
+                continue
+            try:
+                entry = ThreadEntry(
+                    account_id=acc_id,
+                    thread_url=thread_url,
+                    system_hash=str(item.get("system_hash") or ""),
+                    tools_hash=str(item.get("tools_hash") or ""),
+                    message_hashes=[str(x) for x in (item.get("message_hashes") or [])],
+                    turn_count=int(item.get("turn_count") or 0),
+                    last_used_at=float(item.get("last_used_at") or 0.0),
+                )
+            except (TypeError, ValueError):
+                continue
+            self._entries[(acc_id, thread_url)] = entry
+        for rid, pair in (raw.get("response_index") or {}).items():
+            if isinstance(pair, list) and len(pair) == 2:
+                self._response_index[str(rid)] = (str(pair[0]), str(pair[1]))
+        self._prune_locked(time.time())
+
+    def _save_locked(self) -> None:
+        if self._storage_path is None:
+            return
+        payload = {
+            "entries": [
+                {
+                    "account_id": e.account_id,
+                    "thread_url": e.thread_url,
+                    "system_hash": e.system_hash,
+                    "tools_hash": e.tools_hash,
+                    "message_hashes": e.message_hashes,
+                    "turn_count": e.turn_count,
+                    "last_used_at": e.last_used_at,
+                }
+                for e in self._entries.values()
+            ],
+            "response_index": {rid: [k[0], k[1]] for rid, k in self._response_index.items()},
+        }
+        tmp_path = self._storage_path.with_name(
+            f"{self._storage_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
+        try:
+            os.makedirs(self._storage_path.parent, exist_ok=True)
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_path, self._storage_path)
+        except OSError:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
 
     def _prune_locked(self, now: float) -> None:
         expired = [k for k, v in self._entries.items() if (now - v.last_used_at) > self.ttl_seconds]
@@ -77,7 +155,7 @@ class ThreadStateStore:
         message_hashes: list[str],
         previous_response_id: str | None = None,
     ) -> tuple[ThreadEntry, int] | None:
-        now = time.monotonic()
+        now = time.time()
         with self._lock:
             self._prune_locked(now)
             candidates: list[ThreadEntry] = []
@@ -113,8 +191,8 @@ class ThreadStateStore:
         turn_increment: int = 1,
     ) -> ThreadEntry:
         if not thread_url:
-            return ThreadEntry(account_id, "", system_hash, tools_hash, list(message_hashes), turn_increment, time.monotonic())
-        now = time.monotonic()
+            return ThreadEntry(account_id, "", system_hash, tools_hash, list(message_hashes), turn_increment, time.time())
+        now = time.time()
         key = (account_id, thread_url)
         with self._lock:
             self._prune_locked(now)
@@ -134,6 +212,7 @@ class ThreadStateStore:
             if response_id:
                 self._response_index[response_id] = key
             self._prune_locked(now)
+            self._save_locked()
             return entry
 
     def invalidate(self, account_id: str, thread_url: str | None = None) -> None:
@@ -146,6 +225,7 @@ class ThreadStateStore:
                 self._entries.pop(k, None)
             valid_keys = set(self._entries.keys())
             self._response_index = {rid: key for rid, key in self._response_index.items() if key in valid_keys}
+            self._save_locked()
 
 
 def _clip(text: str, limit: int) -> str:

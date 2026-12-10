@@ -1,16 +1,16 @@
 {
-  "version": "1.7.1",
-  "updated_at": "2026-12-09",
+  "version": "1.7.2",
+  "updated_at": "2026-12-10",
   "repo": "Nam13999927/museapi",
   "branch": "main",
   "highlights_vi": [
-    "Bảo mật & ổn định: chuyển tự đăng nhập sang #key= (không ghi vào log), gắn xác thực cho kiểm tra bản mới, vá treo stream khi ngắt kết nối.",
-    "Đa nền tảng: nhận Edge 64-bit & Brave trên Windows, bỏ qua proxy hệ thống với localhost, sửa đọc UTF-8 BOM và script WSL/Linux.",
-    "Tăng tốc: gộp Network.setCookies thành 1 lệnh CDP, bỏ wake thừa khi VM đã chạy, giảm reflow DOM và ghi file JSON theo khóa tách biệt."
+    "Cầu nối Agent chuẩn strict envelope (protocol_version: 2 + request_id): loại bỏ lỗi Muse hiểu nhầm là chat web và từ chối sửa file local trong Codex / Claude Code.",
+    "Chặn rò rỉ câu từ chối khi streaming, tự phục hồi 1 lượt và tự hủy thread nhiễm từ chối trong THREAD_STORE lưu đĩa (data/threads.json).",
+    "Lọc bỏ chip gợi ý follow-up khỏi DOM capture (dom_capture.js) và ổn định stream anchor delta trên engine."
   ],
   "highlights_en": [
-    "Security & reliability: switch auto-login to #key= (never logged), require auth on update check, fix stream disconnect deadlock.",
-    "Cross-platform: detect 64-bit Edge & Brave on Windows, bypass system proxies on localhost, fix UTF-8 BOM & WSL/Linux scripts.",
-    "Performance: bulk Network.setCookies in 1 CDP call, skip redundant VM wake when RUNNING, reduce DOM reflow and split store locks."
+    "Strict-envelope agent bridge (protocol_version: 2 + per-turn request_id): prevents Muse web-chat refusals during local coding sessions in Codex / Claude Code.",
+    "Zero-leak streaming gate with automatic 1-turn recovery, disk-backed THREAD_STORE (data/threads.json), and poisoned-thread invalidation.",
+    "Filter follow-up suggestion chips from DOM capture (dom_capture.js) and harden streaming delta extraction."
   ]
 }

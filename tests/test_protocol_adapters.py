@@ -275,6 +275,138 @@ class ProtocolAdaptersTests(unittest.TestCase):
         self.assertEqual(done_items[0]["namespace"], "mcp__cua_repl")
         self.assertEqual(done_items[0]["name"], "js")
 
+    def test_strict_envelope_sse_holds_refusal_and_repairs_without_leaking(self):
+        rid = "abc123def456"
+        tools = [CanonicalTool(name="exec", kind="custom", parameters={"type": "object", "required": ["input"]})]
+        refusal_chunks = [
+            "Mình hiểu bạn muốn sửa thẳng, ",
+            "nhưng ở chat web này mình không ghi được vào G:\\wireguardcustom trên máy bạn.",
+        ]
+        repair_reasons = []
+
+        def repair_runner(reason: str, allowed: list[str]) -> str:
+            repair_reasons.append(reason)
+            return f'```json\n{{"protocol_version":2,"request_id":"{rid}","type":"tool_calls","calls":[{{"id":"c1","name":"exec","arguments":{{"input":"ls"}}}}]}}\n```'
+
+        result_out = {}
+        sse = list(
+            iter_responses_sse(
+                "resp_strict_1",
+                "msg_strict_1",
+                1700000000,
+                "gpt-6.2-sol",
+                refusal_chunks,
+                tools,
+                "auto",
+                50,
+                estimate_tokens,
+                repair_runner=repair_runner,
+                result_out=result_out,
+                request_id=rid,
+            )
+        )
+        raw_sse = "".join(sse)
+        self.assertEqual(len(repair_reasons), 1)
+        self.assertIn("active local workspace bridge", repair_reasons[0])
+        # Zero refusal text leaked to client SSE!
+        self.assertNotIn("chat web này", raw_sse)
+        self.assertNotIn("không ghi được", raw_sse)
+        self.assertIn("response.custom_tool_call_input.delta", raw_sse)
+        self.assertEqual(result_out["parsed"].tool_calls[0].name, "exec")
+
+    def test_strict_envelope_sse_streams_final_and_falls_back_cleanly_if_repair_stays_plain(self):
+        rid = "fedcba654321"
+        tools = [CanonicalTool(name="Read", parameters={"type": "object", "required": ["file_path"]})]
+
+        # 1. Valid type:final streams clean message text with zero JSON wrapper
+        final_chunks = [
+            '```json\n{"protocol_version":2,',
+            f'"request_id":"{rid}","type":"final","message":"Đã sửa ',
+            'xong P0.\\nTest OK."}\n```',
+        ]
+        sse1 = list(
+            iter_anthropic_sse(
+                "msg_f1",
+                "claude-sonnet-4-5",
+                final_chunks,
+                tools,
+                "auto",
+                10,
+                estimate_tokens,
+                request_id=rid,
+            )
+        )
+        events1 = _parse_named_sse(sse1)
+        deltas1 = [d["delta"]["text"] for n, d in events1 if n == "content_block_delta" and d["delta"]["type"] == "text_delta"]
+        self.assertEqual("".join(deltas1), "Đã sửa xong P0.\nTest OK.")
+        self.assertNotIn("protocol_version", "".join(sse1))
+
+        # 2. Plain text repaired into valid type:final emits repaired text (not blank!)
+        sse2 = list(
+            iter_openai_chat_sse(
+                "cid_f2",
+                1700000000,
+                "gpt-4o",
+                ["Plain answer without JSON wrapper."],
+                tools,
+                "auto",
+                False,
+                10,
+                estimate_tokens,
+                repair_runner=lambda err, allowed: f'```json\n{{"protocol_version":2,"request_id":"{rid}","type":"final","message":"Wrapped final answer."}}\n```',
+                request_id=rid,
+            )
+        )
+        raw2 = "".join(sse2)
+        self.assertIn("Wrapped final answer.", raw2)
+        self.assertNotIn("Plain answer without JSON wrapper.", raw2)
+
+        # 3. Persistent plain text after repair falls back to text instead of empty output
+        sse3 = list(
+            iter_responses_sse(
+                "resp_f3",
+                "msg_f3",
+                1700000000,
+                "gpt-5-codex",
+                ["Still plain text 1"],
+                tools,
+                "auto",
+                10,
+                estimate_tokens,
+                repair_runner=lambda err, allowed: "Still plain text 2",
+                request_id=rid,
+            )
+        )
+        self.assertIn("Still plain text 2", "".join(sse3))
+
+    def test_strict_envelope_final_refusal_repaired_to_final_keeps_stream_and_parsed_in_sync(self):
+        rid = "112233445566"
+        tools = [CanonicalTool(name="exec", kind="custom", parameters={"type": "object", "required": ["input"]})]
+        wrapped_refusal = [
+            f'```json\n{{"protocol_version":2,"request_id":"{rid}","type":"final","message":"Ở chat web này mình không ghi được vào G:\\\\wireguardcustom"}}\n```'
+        ]
+        result_out = {}
+        sse = list(
+            iter_responses_sse(
+                "resp_sync",
+                "msg_sync",
+                1700000000,
+                "gpt-6.2-sol",
+                wrapped_refusal,
+                tools,
+                "auto",
+                10,
+                estimate_tokens,
+                repair_runner=lambda err, allowed: f'```json\n{{"protocol_version":2,"request_id":"{rid}","type":"final","message":"Đã xác nhận cầu nối sẵn sàng."}}\n```',
+                result_out=result_out,
+                request_id=rid,
+            )
+        )
+        events = _parse_named_sse(sse)
+        streamed = "".join(d["delta"] for n, d in events if n == "response.output_text.delta")
+        self.assertIn("Đã xác nhận cầu nối sẵn sàng.", streamed)
+        self.assertEqual(result_out["parsed"].text, streamed)
+
 
 if __name__ == "__main__":
     unittest.main()
