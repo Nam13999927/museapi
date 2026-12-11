@@ -604,6 +604,66 @@ class ProtocolAdaptersTests(unittest.TestCase):
         self.assertEqual(oa.messages[0].images, ["https://example.com/2.png"])
         self.assertEqual(oa.messages[1].images, [])
 
+    def test_responses_mid_conversation_developer_message_keeps_system_text_stable(self):
+        base_input = [
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Lead dev prompt"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Start task"}]},
+        ]
+        tools = [
+            {"type": "namespace", "name": "functions", "tools": [{"type": "custom", "name": "exec", "description": "run"}]},
+            {"type": "namespace", "name": "clock", "tools": [{"type": "function", "name": "sleep"}]},
+        ]
+        t1 = parse_responses_request({"instructions": "Core", "tools": tools, "input": base_input})
+        t2 = parse_responses_request(
+            {
+                "instructions": "Core",
+                "tools": tools,
+                "input": [
+                    *base_input,
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Working"}]},
+                    {
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": "<command_sessions>running 123</command_sessions>"}],
+                    },
+                    {
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": "The following namespaces are no longer available:\n- clock"}],
+                    },
+                ],
+            }
+        )
+        self.assertEqual(t1.system_text, "Core\n\nLead dev prompt")
+        self.assertEqual(t2.system_text, t1.system_text)
+        self.assertEqual(t2.messages[2].role, "system")
+        self.assertIn("<command_sessions>running 123</command_sessions>", t2.messages[2].text)
+        self.assertEqual([t.name for t in t2.tools], ["exec"])
+
+    def test_openai_chat_mid_conversation_developer_message_keeps_system_text_stable(self):
+        t1 = parse_openai_chat_request(
+            {
+                "messages": [
+                    {"role": "system", "content": "Lead sys"},
+                    {"role": "user", "content": "Hello"},
+                ]
+            }
+        )
+        t2 = parse_openai_chat_request(
+            {
+                "messages": [
+                    {"role": "system", "content": "Lead sys"},
+                    {"role": "user", "content": "Hello"},
+                    {"role": "assistant", "content": "Hi"},
+                    {"role": "developer", "content": "<command_sessions>exited 42</command_sessions>"},
+                ]
+            }
+        )
+        self.assertEqual(t1.system_text, "Lead sys")
+        self.assertEqual(t2.system_text, "Lead sys")
+        self.assertEqual(t2.messages[-1].role, "system")
+        self.assertEqual(t2.messages[-1].text, "<command_sessions>exited 42</command_sessions>")
+
 
 if __name__ == "__main__":
     unittest.main()

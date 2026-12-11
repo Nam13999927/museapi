@@ -283,10 +283,19 @@ def parse_responses_request(req_dict: dict) -> ParsedClientRequest:
             if item.get("role") and itype in {"", "message"}:
                 role = str(item["role"]).strip().lower()
                 if role in {"system", "developer"}:
-                    txt = _extract_oa_content(item.get("content"), images)
+                    msg_imgs: list[str] = []
+                    txt = _extract_oa_content(item.get("content"), msg_imgs)
+                    for u in msg_imgs:
+                        _add_image(images, u)
                     if txt:
                         _parse_removed_tools_notice(txt, removed_namespaces, removed_tools)
-                        system_text = f"{system_text}\n\n{txt}".strip() if system_text else txt
+                    if not messages:
+                        if txt:
+                            system_text = f"{system_text}\n\n{txt}".strip() if system_text else txt
+                    elif txt or msg_imgs:
+                        messages.append(
+                            CanonicalMessage(role="system", text=txt, images=msg_imgs)
+                        )
                 else:
                     msg_imgs: list[str] = []
                     txt = _extract_oa_content(item.get("content"), msg_imgs)
@@ -433,8 +442,11 @@ def parse_openai_chat_request(req_dict: dict) -> ParsedClientRequest:
         for u in msg_imgs:
             _add_image(images, u)
         if role in {"system", "developer"}:
-            if txt.strip():
-                sys_parts.append(txt.strip())
+            if not messages:
+                if txt.strip():
+                    sys_parts.append(txt.strip())
+            elif txt or msg_imgs:
+                messages.append(CanonicalMessage(role="system", text=txt, images=msg_imgs))
         elif role == "assistant":
             tcs: list[CanonicalToolCall] = []
             for raw_tc in m.get("tool_calls") or []:

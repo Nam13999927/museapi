@@ -6,11 +6,13 @@
   "highlights_vi": [
     "Tự phục hồi Stage-2 sang thread mới / tài khoản dự phòng khi vẫn bị từ chối hoặc lỗi protocol, kèm SSE keepalive chống ngắt kết nối khi model đang suy nghĩ (thinking cap 150s).",
     "Nâng cấp tool bridge: rút gọn danh sách tool nhưng giữ schema enum/array/object, parse loose JSON không làm hỏng ngoặc kép cong, chặn fuzzy match khác động từ và bảo toàn đầy đủ AGENTS.md / thẻ XML.",
-    "Hỗ trợ tối đa 10 ảnh mỗi phiên (cơ chế trượt giữ ảnh mới nhất) và chỉ upload ảnh mới (delta) khi tái sử dụng thread."
+    "Hỗ trợ tối đa 10 ảnh mỗi phiên (cơ chế trượt giữ ảnh mới nhất) và chỉ upload ảnh mới (delta) khi tái sử dụng thread.",
+    "Sửa lỗi tin nhắn developer/system chèn giữa hội thoại (như <command_sessions> của Codex) làm đổi system_hash gây vỡ thread reuse liên tục, đồng thời nâng cấp bộ nén lịch sử (compact_messages) để giữ trọn prompt đang làm và lịch sử lệnh exec/apply_patch."
   ],
   "highlights_en": [
     "Stage-2 fresh-thread / alternate-account recovery on persistent bridge refusals or protocol errors, plus periodic SSE keepalive comments and a 150s thinking first-token cap.",
     "Hardened tool bridge: compact tool manifest preserving enum/array/object schemas, curly-quote-safe loose JSON parsing, cross-verb fuzzy-match guard, and subsection-safe AGENTS.md / XML sanitization.",
-    "Support up to 10 chat images via sliding window and upload only delta images when reusing an existing Muse thread."
+    "Support up to 10 chat images via sliding window and upload only delta images when reusing an existing Muse thread.",
+    "Keep system_text stable across mid-conversation developer/system updates (such as Codex <command_sessions>) to prevent spurious thread resets, and harden compact_messages to preserve active long user prompts, assistant progress, and custom exec/apply_patch tool history."
   ]
 }

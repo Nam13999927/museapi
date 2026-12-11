@@ -102,6 +102,91 @@ class ThreadStateTests(unittest.TestCase):
         self.assertIn("src/mod_0.py", compacted[0].text)
         self.assertIn("Now apply the final fix", compacted[-1].text)
 
+    def test_compact_messages_preserves_long_user_prompt_and_codex_exec_history(self):
+        long_prompt = (
+            "Optimize WarpSmart installer under 40MB without changing the design system. "
+            + " ".join(f"Requirement_{i}" for i in range(120))
+            + " FINAL_MARKER_2000"
+        )
+        self.assertGreater(len(long_prompt), 1800)
+
+        msgs = [
+            CanonicalMessage(role="user", text="<environment_context>\n  <cwd>G:\\wireguardcustom</cwd>\n</environment_context>"),
+            CanonicalMessage(role="user", text=long_prompt),
+            CanonicalMessage(
+                role="assistant",
+                text="Measured baseline installer at 110MB; trimming WinForms dependencies next.",
+                tool_calls=[
+                    CanonicalToolCall(
+                        id="c_exec",
+                        name="exec",
+                        arguments="text(await tools.exec_command({cmd:'dotnet publish -p:PublishTrimmed=true'}));",
+                        kind="custom",
+                    ),
+                    CanonicalToolCall(
+                        id="c_patch",
+                        name="apply_patch",
+                        arguments="*** Begin Patch\n*** Update File: src/WarpSmart.UI/WarpSmart.UI.csproj\n@@\n*** End Patch",
+                        kind="custom",
+                    ),
+                ],
+            ),
+        ]
+        for i in range(8):
+            msgs.append(
+                CanonicalMessage(
+                    role="assistant",
+                    tool_calls=[CanonicalToolCall(id=f"c{i}", name="exec", arguments=f"step_{i}")],
+                )
+            )
+            msgs.append(
+                CanonicalMessage(
+                    role="tool",
+                    tool_call_id=f"c{i}",
+                    tool_name="exec",
+                    text="y" * 5000,
+                )
+            )
+
+        compacted = compact_messages(msgs, max_chars=25000, keep_recent=4)
+        total_len = sum(len(m.text) for m in compacted)
+        self.assertLessEqual(total_len, 25000)
+        summary = compacted[0].text
+        self.assertIn("FINAL_MARKER_2000", summary)
+        self.assertNotIn("<environment_context>", summary)
+        self.assertIn("src/WarpSmart.UI/WarpSmart.UI.csproj", summary)
+        self.assertIn("exec: text(await tools.exec_command", summary)
+        self.assertIn("Measured baseline installer at 110MB", summary)
+
+    def test_compact_messages_protects_recent_user_prompt_avoids_orphan_tool_and_caps_last(self):
+        recent_prompt = "ACTIVE_RECENT_PROMPT " + ("Z" * 1600) + " END_RECENT_PROMPT"
+        msgs = [
+            CanonicalMessage(role="user", text="Old task"),
+            CanonicalMessage(role="assistant", tool_calls=[CanonicalToolCall(id="c0", name="exec", arguments="s0")]),
+            CanonicalMessage(role="tool", tool_call_id="c0", tool_name="exec", text="a" * 3000),
+            CanonicalMessage(role="user", text="<turn_aborted>interrupted</turn_aborted>"),
+            CanonicalMessage(role="assistant", tool_calls=[CanonicalToolCall(id="c1", name="exec", arguments="s1")]),
+            CanonicalMessage(role="tool", tool_call_id="c1", tool_name="exec", text="b" * 3000),
+            CanonicalMessage(role="user", text=recent_prompt),
+            CanonicalMessage(role="assistant", tool_calls=[CanonicalToolCall(id="c2", name="exec", arguments="s2")]),
+            CanonicalMessage(role="tool", tool_call_id="c2", tool_name="exec", text="c" * 7000),
+        ]
+        # keep_recent=4 would land on c1's tool output (index 5) -> should pull back to include c1's assistant call
+        compacted_pair = compact_messages(msgs, max_chars=13000, keep_recent=4)
+        self.assertEqual(compacted_pair[1].role, "assistant")
+        self.assertEqual(compacted_pair[1].tool_calls[0].id, "c1")
+
+        # Tight budget: giant last tool output must be trimmed before dropping recent user prompt
+        compacted = compact_messages(msgs, max_chars=8000, keep_recent=4)
+        self.assertLessEqual(sum(len(m.text) for m in compacted), 8000)
+        # <turn_aborted> must not replace "Old task" in summary
+        self.assertIn("Old task", compacted[0].text)
+        self.assertNotIn("<turn_aborted>", compacted[0].text)
+        # Recent user prompt must remain intact (not truncated at 1200 chars or popped)
+        joined = "\n".join(m.text for m in compacted)
+        self.assertIn("END_RECENT_PROMPT", joined)
+        self.assertNotEqual(compacted[1].role, "tool")
+
     def test_thread_store_persists_across_restarts_and_prunes_expired(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:

@@ -795,6 +795,85 @@ class GatewayIntegrationTests(unittest.TestCase):
         finally:
             app._prepare_reference_images = orig_prepare
 
+    def test_codex_responses_reuses_thread_across_command_sessions_developer_updates(self):
+        tools = [
+            {
+                "type": "namespace",
+                "name": "functions",
+                "tools": [{"type": "custom", "name": "exec", "description": "run js"}],
+            }
+        ]
+        base_inp = [
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Lead instructions"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Optimize project"}]},
+        ]
+        self.queued_replies.append([
+            '```tool_calls\n[{"id":"c1","name":"exec","arguments":{"input":"text(1)"}}]\n```'
+        ])
+        r1 = asyncio.run(
+            _asgi_req(
+                "POST",
+                "/v1/responses",
+                {"model": "gpt-6.2-sol", "instructions": "Codex", "tools": tools, "input": base_inp, "stream": False},
+                {"Authorization": "Bearer gateway-test-key"},
+            )
+        )
+        self.assertEqual(r1["status"], 200)
+        self.assertIsNone(self.calls[0]["kwargs"].get("reuse_thread_url"))
+        acc_first = self.calls[0]["account_id"]
+
+        turn2_inp = [
+            *base_inp,
+            {"type": "custom_tool_call", "call_id": "c1", "name": "exec", "input": "text(1)"},
+            {"type": "custom_tool_call_output", "call_id": "c1", "output": "ok1"},
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "<command_sessions>running 101</command_sessions>"}],
+            },
+        ]
+        self.queued_replies.append([
+            '```tool_calls\n[{"id":"c2","name":"exec","arguments":{"input":"text(2)"}}]\n```'
+        ])
+        r2 = asyncio.run(
+            _asgi_req(
+                "POST",
+                "/v1/responses",
+                {"model": "gpt-6.2-sol", "instructions": "Codex", "tools": tools, "input": turn2_inp, "stream": False},
+                {"Authorization": "Bearer gateway-test-key"},
+            )
+        )
+        self.assertEqual(r2["status"], 200)
+        self.assertEqual(self.calls[1]["kwargs"].get("reuse_thread_url"), "https://muse.ai/thread/thr_1")
+        self.assertEqual(self.calls[1]["account_id"], acc_first)
+        self.assertIn("<command_sessions>running 101</command_sessions>", self.calls[1]["prompt"])
+
+        turn3_inp = [
+            *turn2_inp,
+            {"type": "custom_tool_call", "call_id": "c2", "name": "exec", "input": "text(2)"},
+            {"type": "custom_tool_call_output", "call_id": "c2", "output": "ok2"},
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "<command_sessions>exited 101</command_sessions>"}],
+            },
+        ]
+        self.queued_replies.append([
+            '```json\n{"protocol_version":2,"type":"final","message":"All done"}\n```'
+        ])
+        r3 = asyncio.run(
+            _asgi_req(
+                "POST",
+                "/v1/responses",
+                {"model": "gpt-6.2-sol", "instructions": "Codex", "tools": tools, "input": turn3_inp, "stream": False},
+                {"Authorization": "Bearer gateway-test-key"},
+            )
+        )
+        self.assertEqual(r3["status"], 200)
+        self.assertEqual(self.calls[2]["kwargs"].get("reuse_thread_url"), "https://muse.ai/thread/thr_1")
+        self.assertEqual(self.calls[2]["account_id"], acc_first)
+        self.assertIn("<command_sessions>exited 101</command_sessions>", self.calls[2]["prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()

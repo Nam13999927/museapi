@@ -235,6 +235,25 @@ def _clip(text: str, limit: int) -> str:
     return collapsed[: max(0, limit - 1)].rstrip() + "…"
 
 
+def _clip_multiline(text: str, limit: int) -> str:
+    cleaned = (text or "").strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _is_boilerplate_user_msg(text: str) -> bool:
+    s = (text or "").lstrip()
+    low = s.lower()
+    return (
+        low.startswith("<environment_context>")
+        or low.startswith("<permissions")
+        or low.startswith("<instructions>")
+        or low.startswith("<turn_aborted>")
+        or low.startswith("# agents.md")
+    )
+
+
 def _msg_char_len(msg: CanonicalMessage) -> int:
     tc_len = sum(len(json.dumps(c.arguments, ensure_ascii=False)) + len(c.name) for c in msg.tool_calls)
     return len(msg.text) + tc_len + 32
@@ -243,7 +262,7 @@ def _msg_char_len(msg: CanonicalMessage) -> int:
 def compact_messages(
     messages: list[CanonicalMessage],
     max_chars: int = 80000,
-    keep_recent: int = 8,
+    keep_recent: int = 14,
 ) -> list[CanonicalMessage]:
     """Deterministically summarize older turns when payload exceeds max_chars."""
     if not messages:
@@ -253,27 +272,46 @@ def compact_messages(
         return messages
 
     split_idx = max(0, len(messages) - keep_recent)
+    if (
+        split_idx > 0
+        and messages[split_idx].role == "tool"
+        and messages[split_idx - 1].role == "assistant"
+        and messages[split_idx - 1].tool_calls
+    ):
+        split_idx -= 1
     older = messages[:split_idx]
     recent = [replace(m) for m in messages[split_idx:]]
 
-    goals: list[str] = []
+    user_msgs: list[tuple[bool, str]] = []
     files: list[str] = []
     commands: list[str] = []
     errors: list[str] = []
+    assistant_notes: list[str] = []
 
     for msg in older:
         if msg.role == "user" and msg.text.strip():
-            g = _clip(msg.text, 220)
-            if g and g not in goals:
-                goals.append(g)
+            user_msgs.append((_is_boilerplate_user_msg(msg.text), msg.text.strip()))
+        elif msg.role == "assistant" and msg.text.strip():
+            note = _clip(msg.text, 300)
+            if note and note not in assistant_notes:
+                assistant_notes.append(note)
         for tc in msg.tool_calls:
-            args = tc.arguments if isinstance(tc.arguments, dict) else {}
-            path = args.get("file_path") or args.get("path") or args.get("notebook_path")
-            if isinstance(path, str) and path and path not in files:
-                files.append(path)
-            cmd = args.get("command") or args.get("cmd")
-            if isinstance(cmd, str) and cmd:
-                c_str = _clip(cmd, 100)
+            args = tc.arguments
+            if isinstance(args, dict):
+                path = args.get("file_path") or args.get("path") or args.get("notebook_path")
+                if isinstance(path, str) and path and path not in files:
+                    files.append(path)
+                cmd = args.get("command") or args.get("cmd") or args.get("input") or args.get("code")
+                if isinstance(cmd, str) and cmd.strip():
+                    c_str = _clip(f"{tc.name}: {cmd}" if tc.name else cmd, 140)
+                    if c_str not in commands:
+                        commands.append(c_str)
+            elif isinstance(args, str) and args.strip():
+                for p in re.findall(r"^\*\*\* (?:Update|Add|Delete) File:\s*(.+)$", args, flags=re.M):
+                    p_clean = p.strip()
+                    if p_clean and p_clean not in files:
+                        files.append(p_clean)
+                c_str = _clip(f"{tc.name}: {args}" if tc.name else args, 140)
                 if c_str not in commands:
                     commands.append(c_str)
         if msg.role == "tool" and msg.text:
@@ -281,22 +319,40 @@ def compact_messages(
             if any(tok in low for tok in ("error", "exception", "traceback", "failed")):
                 errors.append(_clip(f"{msg.tool_name or 'tool'}: {msg.text}", 160))
 
+    non_boiler = [raw for is_bp, raw in user_msgs if not is_bp]
+    active_goal = non_boiler[-1] if non_boiler else (user_msgs[-1][1] if user_msgs else "")
+    earlier_goals: list[str] = []
+    for raw in non_boiler[:-1]:
+        g = _clip(raw, 300)
+        if g and g != _clip(active_goal, 300) and g not in earlier_goals:
+            earlier_goals.append(g)
+
     summary_parts = [f"<compacted_history>\nOmitted earlier messages: {len(older)}"]
-    if goals:
-        kept_goals = goals if len(goals) <= 4 else [goals[0], *goals[-3:]]
-        summary_parts.append("Goals:\n" + "\n".join(f"- {g}" for g in kept_goals))
+    if earlier_goals:
+        summary_parts.append("Goals:\n" + "\n".join(f"- {g}" for g in earlier_goals[-3:]))
+    if active_goal:
+        active_limit = min(4000, max(500, max_chars // 4))
+        summary_parts.append("Active user request:\n" + _clip_multiline(active_goal, active_limit))
+    if assistant_notes:
+        summary_parts.append("Recent assistant progress:\n" + "\n".join(f"- {n}" for n in assistant_notes[-3:]))
     if files:
         summary_parts.append("Files touched:\n" + "\n".join(f"- {f}" for f in files[-25:]))
     if commands:
-        summary_parts.append("Commands run:\n" + "\n".join(f"- {c}" for c in commands[-10:]))
+        summary_parts.append("Commands run:\n" + "\n".join(f"- {c}" for c in commands[-15:]))
     if errors:
         summary_parts.append("Notable errors:\n" + "\n".join(f"- {e}" for e in errors[-6:]))
     summary_parts.append("</compacted_history>")
 
-    summary_msg = CanonicalMessage(role="user", text="\n\n".join(summary_parts))
+    summary_text = "\n\n".join(summary_parts)
+    summary_cap = max(1000, max_chars // 2)
+    if len(summary_text) > summary_cap:
+        closing = "\n</compacted_history>"
+        summary_text = summary_text[: max(0, summary_cap - len(closing) - 1)].rstrip() + "…" + closing
+
+    summary_msg = CanonicalMessage(role="user", text=summary_text)
     result = [summary_msg, *recent]
 
-    # If recent messages themselves exceed max_chars, clip oversized tool/assistant bodies except the last turn.
+    # If recent messages themselves exceed max_chars, clip oversized non-user bodies except the last turn.
     budget = max_chars - _msg_char_len(summary_msg)
     used = sum(_msg_char_len(m) for m in recent)
     if used > budget and len(recent) > 1:
@@ -304,12 +360,25 @@ def compact_messages(
             if used <= budget:
                 break
             m = recent[i]
+            if m.role == "user":
+                continue
             if len(m.text) > 1200:
                 saved = len(m.text) - 1200
                 m.text = m.text[:1200] + "\n...[truncated during compaction]"
                 used -= saved
     while sum(_msg_char_len(m) for m in result) > max_chars and len(result) > 2:
+        drop_idx = next(
+            (i for i in range(1, len(result) - 1) if result[i].role != "user"),
+            None,
+        )
+        if drop_idx is None:
+            break
+        result.pop(drop_idx)
+    if sum(_msg_char_len(m) for m in result) > max_chars:
+        other_len = sum(_msg_char_len(m) for m in result[:-1])
+        last_limit = max(500, max_chars - other_len - 64)
+        if len(result[-1].text) > last_limit:
+            result[-1].text = result[-1].text[:last_limit] + "\n...[truncated]"
+    while sum(_msg_char_len(m) for m in result) > max_chars and len(result) > 2:
         result.pop(1)
-    if len(result[-1].text) > max_chars - 500:
-        result[-1].text = result[-1].text[: max(500, max_chars - 500)] + "\n...[truncated]"
     return result
