@@ -65,6 +65,7 @@ from tool_bridge import (
     build_delta_prompt,
     build_repair_prompt,
     looks_like_bridge_refusal,
+    new_request_id,
 )
 from auto_login import (
     AccountAuthStore,
@@ -153,7 +154,7 @@ async def _lifespan(_app: FastAPI):
 
 
 CFG.ensure_dirs()
-app = FastAPI(title="museapi", version="1.7.2", lifespan=_lifespan)
+app = FastAPI(title="museapi", version="1.7.3", lifespan=_lifespan)
 
 # Cookie 助手脚本从 muse.ai 页面发起导入请求，需要放行该来源；
 # 浏览器扩展从 chrome-extension:// 发起，也一并放行。
@@ -507,7 +508,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      *, reuse_thread_url: str | None = None,
                      reference_images: list[str] | None = None,
                      meta: dict | None = None,
-                     fallback_prompt: str | None = None):
+                     fallback_prompt: str | None = None,
+                     fallback_reference_images=None):
     """Acquire a generation slot before the account lease; release both after cleanup."""
     import queue
     q = queue.Queue(maxsize=100)
@@ -531,6 +533,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
         slot_acquired = False
         cur_reuse = reuse_thread_url
         cur_prompt = prompt
+        cur_ref_images = reference_images
+        resolved_fallback_imgs = None
         failed_reuse = False
         was_auth_err = False
         completed = False
@@ -586,6 +590,14 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
 
                 if cur_reuse is None and fallback_prompt is not None:
                     cur_prompt = fallback_prompt
+                if cur_reuse is None and fallback_reference_images is not None:
+                    if resolved_fallback_imgs is None:
+                        resolved_fallback_imgs = (
+                            fallback_reference_images()
+                            if callable(fallback_reference_images)
+                            else fallback_reference_images
+                        )
+                    cur_ref_images = resolved_fallback_imgs
 
                 yielded = False
                 try:
@@ -601,8 +613,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     chat_kwargs = {"account_id": cur_id, "stop_event": stop_event}
                     if cur_reuse:
                         chat_kwargs["reuse_thread_url"] = cur_reuse
-                    if reference_images:
-                        chat_kwargs["reference_images"] = reference_images
+                    if cur_ref_images:
+                        chat_kwargs["reference_images"] = cur_ref_images
                     for chunk in engine.chat_stream(
                         cur_cookies, cur_prompt, cur_exp, timeout, **chat_kwargs
                     ):
@@ -705,16 +717,28 @@ def _call_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                       *, reuse_thread_url: str | None = None,
                       reference_images: list[str] | None = None,
                       meta: dict | None = None,
-                      fallback_prompt: str | None = None):
+                      fallback_prompt: str | None = None,
+                      fallback_reference_images=None):
     """Invoke safe_chat_stream safely even when tests patch it with a 5-arg stub."""
-    if reuse_thread_url is None and reference_images is None and meta is None and fallback_prompt is None:
+    if (
+        reuse_thread_url is None
+        and reference_images is None
+        and meta is None
+        and fallback_prompt is None
+        and fallback_reference_images is None
+    ):
         return safe_chat_stream(cookies, prompt, expires, timeout, account_id=account_id)
+    kwargs: dict = {
+        "account_id": account_id,
+        "reuse_thread_url": reuse_thread_url,
+        "reference_images": reference_images,
+        "meta": meta,
+        "fallback_prompt": fallback_prompt,
+    }
+    if fallback_reference_images is not None:
+        kwargs["fallback_reference_images"] = fallback_reference_images
     try:
-        return safe_chat_stream(
-            cookies, prompt, expires, timeout, account_id=account_id,
-            reuse_thread_url=reuse_thread_url, reference_images=reference_images,
-            meta=meta, fallback_prompt=fallback_prompt,
-        )
+        return safe_chat_stream(cookies, prompt, expires, timeout, **kwargs)
     except TypeError:
         return safe_chat_stream(cookies, prompt, expires, timeout, account_id=account_id)
 
@@ -773,6 +797,57 @@ def _make_repair_runner(
     return _runner
 
 
+def _make_fresh_retry_runner(
+    parsed,
+    acc: dict,
+    timeout: int,
+    meta: dict,
+    ref_images: list[str] | None = None,
+):
+    def _fresh_runner() -> tuple[str, str]:
+        cur_id = meta.get("account_id") or acc["id"]
+        old_url = meta.pop("thread_url", None)
+        if old_url:
+            THREAD_STORE.invalidate(cur_id, old_url)
+        fresh_rid = new_request_id()
+        compacted = compact_messages(parsed.messages, max_chars=CFG.max_prompt_chars)
+        fresh_prompt = build_bridged_prompt(
+            parsed.system_text, compacted, parsed.tools, parsed.tool_choice, request_id=fresh_rid
+        )
+        with ACCOUNT_POOL.cond:
+            busy_snapshot = set(ACCOUNT_POOL.busy_accounts)
+        target_acc = (
+            store.pick_account(rotate=True, exclude_ids=busy_snapshot | {cur_id})
+            or store.pick_account(rotate=True, exclude_ids={cur_id})
+            or store.get_account(cur_id)
+            or acc
+        )
+        log.info(
+            "Bridge Stage-2 fresh-thread retry: acc=%s (prev=%s) req_id=%s",
+            target_acc["id"],
+            cur_id,
+            fresh_rid,
+        )
+        eff_ref_images = ref_images
+        if not eff_ref_images and getattr(parsed, "images", None):
+            eff_ref_images = _prepare_reference_images(parsed.images)
+        raw_reply = "".join(
+            _call_chat_stream(
+                target_acc["cookies"],
+                fresh_prompt,
+                target_acc.get("cookies_exp"),
+                timeout,
+                account_id=target_acc["id"],
+                reuse_thread_url=None,
+                reference_images=eff_ref_images or None,
+                meta=meta,
+                fallback_prompt=fresh_prompt,
+            )
+        )
+        return raw_reply, fresh_rid
+    return _fresh_runner
+
+
 def _record_thread_turn(acc_id: str, meta: dict, sys_h: str, tools_h: str,
                         msg_hashes: list[str], parsed_result, response_id: str | None = None,
                         protocol: str | None = None, *, tools_active: bool = False):
@@ -782,8 +857,12 @@ def _record_thread_turn(acc_id: str, meta: dict, sys_h: str, tools_h: str,
     if not t_url:
         return
     eff_acc_id = meta.get("account_id") or acc_id
-    if tools_active and not parsed_result.tool_calls and looks_like_bridge_refusal(parsed_result.text):
-        log.warning("Invalidating poisoned Muse thread %s on account %s after persistent bridge refusal", t_url, eff_acc_id)
+    if (
+        tools_active
+        and not parsed_result.tool_calls
+        and (looks_like_bridge_refusal(parsed_result.text) or bool(parsed_result.repair_error))
+    ):
+        log.warning("Invalidating poisoned Muse thread %s on account %s after persistent bridge refusal/protocol failure", t_url, eff_acc_id)
         THREAD_STORE.invalidate(eff_acc_id, t_url)
         return
     is_responses = protocol == "openai_responses" or bool(response_id)

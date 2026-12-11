@@ -288,7 +288,7 @@ class GatewayIntegrationTests(unittest.TestCase):
         self.assertIn("<role>", sent_prompt)
         self.assertIn("built-in Browser", sent_prompt)
         self.assertIn("<tools>", sent_prompt)
-        self.assertIn('"name": "exec"', sent_prompt)
+        self.assertIn("- exec (custom):", sent_prompt)
         body = res["body"].decode("utf-8")
         self.assertIn("response.custom_tool_call_input.delta", body)
         self.assertIn("exec_command", body)
@@ -625,15 +625,47 @@ class GatewayIntegrationTests(unittest.TestCase):
         self.assertEqual(res_none["status"], 200)
         self.assertEqual(len(self.calls), 1)
 
-    def test_persistent_refusal_invalidates_poisoned_thread_in_thread_store(self):
+    def test_persistent_refusal_invalidates_poisoned_thread_and_recovers_via_stage2(self):
         refusal = (
             "Mình hiểu bạn muốn sửa thẳng, nhưng ở chat web này mình không ghi được vào "
             "G:\\wireguardcustom trên máy bạn."
         )
-        # Turn 1: initial + repair both refuse -> thread must NOT remain reusable in THREAD_STORE
+        # Case A: Stage 0 + Stage 1 refuse, Stage 2 fresh-thread retry succeeds!
+        app.store.add_account({"hatch_sess": "y"}, "acc-backup")
         self.queued_replies.append([refusal])
         self.queued_replies.append([refusal])
+        self.queued_replies.append([
+            '```json\n{"protocol_version":2,"type":"tool_calls","calls":[{"id":"c_stage2","name":"exec","arguments":{"input":"cat ok.txt"}}]}\n```'
+        ])
         tools = [{"type": "custom", "name": "exec", "description": "Run local command"}]
+        res_s2 = asyncio.run(
+            _asgi_req(
+                "POST",
+                "/v1/responses",
+                {
+                    "model": "gpt-5-codex",
+                    "instructions": "Codex instructions",
+                    "input": [{"type": "message", "role": "user", "content": "sửa thẳng vào dự án đi"}],
+                    "tools": tools,
+                    "stream": True,
+                },
+                {"Authorization": "Bearer gateway-test-key"},
+            )
+        )
+        self.assertEqual(res_s2["status"], 200)
+        raw_s2 = res_s2["body"].decode("utf-8")
+        self.assertIn("cat ok.txt", raw_s2)
+        self.assertNotIn("không ghi được", raw_s2)
+        self.assertEqual(len(self.calls), 3)
+
+        # Case B: All 3 stages (0, Stage 1, Stage 2) refuse -> invalidates THREAD_STORE and returns clean fallback
+        self.calls.clear()
+        self.queued_replies.clear()
+        app.THREAD_STORE._entries.clear()
+        app.THREAD_STORE._response_index.clear()
+        self.queued_replies.append([refusal])
+        self.queued_replies.append([refusal])
+        self.queued_replies.append([refusal])
         res1 = asyncio.run(
             _asgi_req(
                 "POST",
@@ -681,6 +713,87 @@ class GatewayIntegrationTests(unittest.TestCase):
         # Prior assistant refusal carried in client history must be scrubbed from the rebuilt prompt
         self.assertNotIn("chat web này", self.calls[-1]["prompt"])
         self.assertEqual(json.loads(res2["body"])["output"][0]["type"], "custom_tool_call")
+
+    def test_sse_with_keepalive_and_delta_images_on_reused_thread(self):
+        import time
+        from services.chat_gateway import sse_with_keepalive
+
+        # 1. Keepalive comments emitted during silent producer pause, real chunks preserved
+        def slow_gen():
+            time.sleep(0.08)
+            yield "data: hello\n\n"
+
+        out = list(sse_with_keepalive(slow_gen(), interval=0.025))
+        self.assertIn(": keepalive\n\n", out)
+        self.assertEqual(out[-1], "data: hello\n\n")
+
+        # 2. Reused thread skips re-uploading historical images on text-only turn 2
+        prep_calls = []
+        orig_prepare = app._prepare_reference_images
+
+        def spy_prepare(imgs):
+            prep_calls.append(list(imgs))
+            return [f"/tmp/{i}.png" for i in range(len(imgs))]
+
+        app._prepare_reference_images = spy_prepare
+        try:
+            self.queued_replies.append(["Saw image 1."])
+            res1 = asyncio.run(
+                _asgi_req(
+                    "POST",
+                    "/v1/responses",
+                    {
+                        "model": "gpt-5-codex",
+                        "input": [
+                            {
+                                "type": "message",
+                                "role": "user",
+                                "content": [
+                                    {"type": "input_text", "text": "describe"},
+                                    {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+                                ],
+                            }
+                        ],
+                        "stream": False,
+                    },
+                    {"Authorization": "Bearer gateway-test-key"},
+                )
+            )
+            self.assertEqual(res1["status"], 200)
+            self.assertEqual(len(prep_calls), 1)
+            self.assertEqual(self.calls[-1]["kwargs"].get("reference_images"), ["/tmp/0.png"])
+
+            # Turn 2: text-only follow-up reuses thread and must NOT prepare or upload old image
+            self.queued_replies.append(["Follow-up answer."])
+            res2 = asyncio.run(
+                _asgi_req(
+                    "POST",
+                    "/v1/responses",
+                    {
+                        "model": "gpt-5-codex",
+                        "input": [
+                            {
+                                "type": "message",
+                                "role": "user",
+                                "content": [
+                                    {"type": "input_text", "text": "describe"},
+                                    {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+                                ],
+                            },
+                            {"type": "message", "role": "assistant", "content": "Saw image 1."},
+                            {"type": "message", "role": "user", "content": "what color?"},
+                        ],
+                        "stream": False,
+                    },
+                    {"Authorization": "Bearer gateway-test-key"},
+                )
+            )
+            self.assertEqual(res2["status"], 200)
+            self.assertEqual(len(prep_calls), 1)
+            self.assertIsNotNone(self.calls[-1]["kwargs"].get("reuse_thread_url"))
+            self.assertIsNone(self.calls[-1]["kwargs"].get("reference_images"))
+        finally:
+            app._prepare_reference_images = orig_prepare
 
 
 if __name__ == "__main__":

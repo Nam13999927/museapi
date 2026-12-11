@@ -1,16 +1,16 @@
 {
-  "version": "1.7.2",
-  "updated_at": "2026-12-10",
+  "version": "1.7.3",
+  "updated_at": "2026-12-11",
   "repo": "Nam13999927/museapi",
   "branch": "main",
   "highlights_vi": [
-    "Cầu nối Agent chuẩn strict envelope (protocol_version: 2 + request_id): loại bỏ lỗi Muse hiểu nhầm là chat web và từ chối sửa file local trong Codex / Claude Code.",
-    "Chặn rò rỉ câu từ chối khi streaming, tự phục hồi 1 lượt và tự hủy thread nhiễm từ chối trong THREAD_STORE lưu đĩa (data/threads.json).",
-    "Lọc bỏ chip gợi ý follow-up khỏi DOM capture (dom_capture.js) và ổn định stream anchor delta trên engine."
+    "Tự phục hồi Stage-2 sang thread mới / tài khoản dự phòng khi vẫn bị từ chối hoặc lỗi protocol, kèm SSE keepalive chống ngắt kết nối khi model đang suy nghĩ (thinking cap 150s).",
+    "Nâng cấp tool bridge: rút gọn danh sách tool nhưng giữ schema enum/array/object, parse loose JSON không làm hỏng ngoặc kép cong, chặn fuzzy match khác động từ và bảo toàn đầy đủ AGENTS.md / thẻ XML.",
+    "Hỗ trợ tối đa 10 ảnh mỗi phiên (cơ chế trượt giữ ảnh mới nhất) và chỉ upload ảnh mới (delta) khi tái sử dụng thread."
   ],
   "highlights_en": [
-    "Strict-envelope agent bridge (protocol_version: 2 + per-turn request_id): prevents Muse web-chat refusals during local coding sessions in Codex / Claude Code.",
-    "Zero-leak streaming gate with automatic 1-turn recovery, disk-backed THREAD_STORE (data/threads.json), and poisoned-thread invalidation.",
-    "Filter follow-up suggestion chips from DOM capture (dom_capture.js) and harden streaming delta extraction."
+    "Stage-2 fresh-thread / alternate-account recovery on persistent bridge refusals or protocol errors, plus periodic SSE keepalive comments and a 150s thinking first-token cap.",
+    "Hardened tool bridge: compact tool manifest preserving enum/array/object schemas, curly-quote-safe loose JSON parsing, cross-verb fuzzy-match guard, and subsection-safe AGENTS.md / XML sanitization.",
+    "Support up to 10 chat images via sliding window and upload only delta images when reusing an existing Muse thread."
   ]
 }

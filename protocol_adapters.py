@@ -3,9 +3,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import logging
 from typing import Any, Callable, Iterable
 
 from services.chat_gateway import estimate_tokens
+
+log = logging.getLogger("muse2api")
 from tool_bridge import (
     BRIDGE_REFUSAL_REPAIR_REASON,
     CanonicalMessage,
@@ -20,7 +23,7 @@ from tool_bridge import (
     tools_enabled,
 )
 
-MAX_CHAT_IMAGES = 4
+MAX_CHAT_IMAGES = 10
 
 
 @dataclass
@@ -39,7 +42,7 @@ def _add_image(images: list[str], url: str) -> None:
     if not url:
         return
     if len(images) >= MAX_CHAT_IMAGES:
-        raise ValueError(f"At most {MAX_CHAT_IMAGES} images per request are supported")
+        images.pop(0)
     images.append(url)
 
 
@@ -88,14 +91,17 @@ def _extract_anthropic_blocks(
             tuid = str(block.get("tool_use_id") or "")
             sub = block.get("content")
             if isinstance(sub, str):
-                tool_results.append((tuid, sub))
+                tool_results.append((tuid, sub, []))
             elif isinstance(sub, list):
-                sub_t, _, _ = _extract_anthropic_blocks(sub, images)
-                tool_results.append((tuid, sub_t))
+                sub_imgs: list[str] = []
+                sub_t, _, _ = _extract_anthropic_blocks(sub, sub_imgs)
+                for u in sub_imgs:
+                    _add_image(images, u)
+                tool_results.append((tuid, sub_t, sub_imgs))
             elif sub is not None:
-                tool_results.append((tuid, json.dumps(sub, ensure_ascii=False)))
+                tool_results.append((tuid, json.dumps(sub, ensure_ascii=False), []))
             else:
-                tool_results.append((tuid, ""))
+                tool_results.append((tuid, "", []))
         elif btype in {"thinking", "redacted_thinking"}:
             continue
         else:
@@ -127,23 +133,27 @@ def parse_anthropic_request(req_dict: dict) -> ParsedClientRequest:
         if not isinstance(m, dict):
             continue
         role = str(m.get("role") or "user").strip().lower()
-        text, tool_uses, tool_results = _extract_anthropic_blocks(m.get("content"), images)
+        msg_imgs: list[str] = []
+        text, tool_uses, tool_results = _extract_anthropic_blocks(m.get("content"), msg_imgs)
+        for u in msg_imgs:
+            _add_image(images, u)
         for tc in tool_uses:
             if tc.id and tc.name:
                 tool_id_to_name[tc.id] = tc.name
         if role == "assistant":
-            if text or tool_uses:
-                messages.append(CanonicalMessage(role="assistant", text=text, tool_calls=tool_uses))
+            if text or tool_uses or msg_imgs:
+                messages.append(CanonicalMessage(role="assistant", text=text, tool_calls=tool_uses, images=msg_imgs))
         else:
-            if text:
-                messages.append(CanonicalMessage(role="user", text=text))
-            for tuid, res_text in tool_results:
+            if text or (msg_imgs and not tool_results):
+                messages.append(CanonicalMessage(role="user", text=text, images=[] if tool_results else msg_imgs))
+            for tuid, res_text, res_imgs in tool_results:
                 messages.append(
                     CanonicalMessage(
                         role="tool",
                         text=res_text,
                         tool_call_id=tuid,
                         tool_name=tool_id_to_name.get(tuid, "tool"),
+                        images=res_imgs,
                     )
                 )
 
@@ -278,9 +288,18 @@ def parse_responses_request(req_dict: dict) -> ParsedClientRequest:
                         _parse_removed_tools_notice(txt, removed_namespaces, removed_tools)
                         system_text = f"{system_text}\n\n{txt}".strip() if system_text else txt
                 else:
-                    txt = _extract_oa_content(item.get("content"), images)
-                    if txt or images:
-                        messages.append(CanonicalMessage(role="assistant" if role == "assistant" else "user", text=txt))
+                    msg_imgs: list[str] = []
+                    txt = _extract_oa_content(item.get("content"), msg_imgs)
+                    for u in msg_imgs:
+                        _add_image(images, u)
+                    if txt or msg_imgs:
+                        messages.append(
+                            CanonicalMessage(
+                                role="assistant" if role == "assistant" else "user",
+                                text=txt,
+                                images=msg_imgs,
+                            )
+                        )
             elif itype == "input_text":
                 messages.append(CanonicalMessage(role="user", text=str(item.get("text") or "")))
             elif itype == "input_image":
@@ -288,7 +307,9 @@ def parse_responses_request(req_dict: dict) -> ParsedClientRequest:
                 if isinstance(url, dict):
                     url = url.get("url")
                 if url:
-                    _add_image(images, str(url))
+                    url_str = str(url)
+                    _add_image(images, url_str)
+                    messages.append(CanonicalMessage(role="user", text="", images=[url_str]))
             elif itype in {"function_call", "custom_tool_call"}:
                 cid = str(item.get("call_id") or item.get("id") or "")
                 name = str(item.get("name") or "")
@@ -314,6 +335,7 @@ def parse_responses_request(req_dict: dict) -> ParsedClientRequest:
             elif itype in {"function_call_output", "custom_tool_call_output"}:
                 cid = str(item.get("call_id") or "")
                 out = item.get("output")
+                out_imgs: list[str] = []
                 if isinstance(out, str):
                     out_str = out
                 elif isinstance(out, list):
@@ -329,7 +351,9 @@ def parse_responses_request(req_dict: dict) -> ParsedClientRequest:
                                 val = blk.get("image_url")
                                 url = val.get("url") if isinstance(val, dict) else (val or blk.get("url"))
                                 if url:
-                                    _add_image(images, str(url))
+                                    url_str = str(url)
+                                    out_imgs.append(url_str)
+                                    _add_image(images, url_str)
                                 parts.append("[image]")
                             else:
                                 parts.append(json.dumps(blk, ensure_ascii=False))
@@ -342,6 +366,7 @@ def parse_responses_request(req_dict: dict) -> ParsedClientRequest:
                         text=out_str,
                         tool_call_id=cid,
                         tool_name=call_id_to_name.get(cid, "tool"),
+                        images=out_imgs,
                     )
                 )
 
@@ -403,7 +428,10 @@ def parse_openai_chat_request(req_dict: dict) -> ParsedClientRequest:
         if not isinstance(m, dict):
             continue
         role = str(m.get("role") or "user").strip().lower()
-        txt = _extract_oa_content(m.get("content"), images)
+        msg_imgs: list[str] = []
+        txt = _extract_oa_content(m.get("content"), msg_imgs)
+        for u in msg_imgs:
+            _add_image(images, u)
         if role in {"system", "developer"}:
             if txt.strip():
                 sys_parts.append(txt.strip())
@@ -423,8 +451,8 @@ def parse_openai_chat_request(req_dict: dict) -> ParsedClientRequest:
                 except Exception:
                     args = {"raw": str(raw_args or "")}
                 tcs.append(CanonicalToolCall(id=cid, name=name, arguments=args, kind="function"))
-            if txt or tcs:
-                messages.append(CanonicalMessage(role="assistant", text=txt, tool_calls=tcs))
+            if txt or tcs or msg_imgs:
+                messages.append(CanonicalMessage(role="assistant", text=txt, tool_calls=tcs, images=msg_imgs))
         elif role == "tool":
             cid = str(m.get("tool_call_id") or "")
             messages.append(
@@ -433,11 +461,12 @@ def parse_openai_chat_request(req_dict: dict) -> ParsedClientRequest:
                     text=txt,
                     tool_call_id=cid,
                     tool_name=tool_id_to_name.get(cid, "tool"),
+                    images=msg_imgs,
                 )
             )
         else:
-            if txt or images:
-                messages.append(CanonicalMessage(role="user", text=txt))
+            if txt or msg_imgs:
+                messages.append(CanonicalMessage(role="user", text=txt, images=msg_imgs))
 
     if not messages and req_dict.get("prompt"):
         messages.append(CanonicalMessage(role="user", text=str(req_dict["prompt"])))
@@ -469,6 +498,7 @@ def _consume_with_gate(
     repair_runner: Callable[[str, list[str]], str] | None,
     *,
     request_id: str | None = None,
+    fresh_retry_runner: Callable[[], tuple[str, str]] | None = None,
 ):
     """Generator yielding safe live text strings and returning final (ParsedToolResult, raw_total_text)."""
     active_tools = tools_enabled(tools, tool_choice)
@@ -500,7 +530,7 @@ def _consume_with_gate(
         repaired_raw = repair_runner(repair_reason, [t.name for t in tools])
         raw_parts.append(repaired_raw)
         repaired = parse_bridged_reply(repaired_raw, tools, tool_choice=tool_choice, request_id=request_id)
-        if repaired.tool_calls or not repaired.repair_error:
+        if repaired.tool_calls or (not repaired.repair_error and not looks_like_bridge_refusal(repaired.text)):
             parsed = repaired
             if not narration_nudge:
                 tail = []
@@ -518,8 +548,48 @@ def _consume_with_gate(
             if fallback_txt:
                 parsed = ParsedToolResult(tool_calls=None, text=fallback_txt, repair_error=repaired.repair_error)
                 tail = [fallback_txt]
-    elif strict and parsed.repair_error and not emitted_any and not tail and parsed.text:
+    elif strict and not parsed.tool_calls and not emitted_any and not tail and parsed.text:
         tail = [parsed.text]
+
+    # Stage 2: If Stage 1 still ended in a bridge refusal OR unresolved protocol error, rotate to a fresh thread / alternate account.
+    if (
+        active_tools
+        and not parsed.tool_calls
+        and (looks_like_bridge_refusal(parsed.text) or bool(parsed.repair_error))
+        and fresh_retry_runner is not None
+    ):
+        try:
+            fresh_raw, fresh_rid = fresh_retry_runner()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Bridge Stage-2 fresh-thread retry failed, keeping fallback reply: %s", exc)
+            fresh_raw, fresh_rid = "", ""
+        if fresh_raw:
+            raw_parts.append(fresh_raw)
+            fresh_parsed = parse_bridged_reply(fresh_raw, tools, tool_choice=tool_choice, request_id=fresh_rid)
+            if fresh_parsed.tool_calls or (not fresh_parsed.repair_error and not looks_like_bridge_refusal(fresh_parsed.text)):
+                if fresh_parsed.tool_calls:
+                    parsed = fresh_parsed
+                    tail = []
+                elif not emitted_parts:
+                    parsed = fresh_parsed
+                    tail = [fresh_parsed.text] if fresh_parsed.text else []
+                else:
+                    already = "".join(emitted_parts)
+                    if fresh_parsed.text and fresh_parsed.text != already:
+                        sep = "\n\n" if already and not already.endswith("\n") else ""
+                        tail = [sep + fresh_parsed.text]
+                        parsed = ParsedToolResult(tool_calls=None, text=already + sep + fresh_parsed.text, repair_error=None)
+                    else:
+                        parsed = fresh_parsed
+                        tail = []
+            else:
+                fallback_txt = (fresh_parsed.text or parsed.text or "").strip()
+                parsed = ParsedToolResult(tool_calls=None, text=fallback_txt, repair_error=fresh_parsed.repair_error)
+                if not emitted_parts:
+                    tail = [fallback_txt] if fallback_txt else []
+        elif not emitted_parts and not tail and parsed.text:
+            tail = [parsed.text]
+
     for piece in tail:
         yield ("text", piece)
     yield ("done", (parsed, "".join(raw_parts)))
@@ -570,6 +640,7 @@ def iter_anthropic_sse(
     result_out: dict | None = None,
     *,
     request_id: str | None = None,
+    fresh_retry_runner: Callable[[], tuple[str, str]] | None = None,
 ):
     yield _sse_named(
         "message_start",
@@ -594,7 +665,14 @@ def iter_anthropic_sse(
     parsed: ParsedToolResult | None = None
     raw_total = ""
 
-    for kind, payload in _consume_with_gate(raw_chunks, tools, tool_choice, repair_runner, request_id=request_id):
+    for kind, payload in _consume_with_gate(
+        raw_chunks,
+        tools,
+        tool_choice,
+        repair_runner,
+        request_id=request_id,
+        fresh_retry_runner=fresh_retry_runner,
+    ):
         if kind == "text":
             if not text_block_open:
                 yield _sse_named(
@@ -646,6 +724,7 @@ def iter_anthropic_sse(
         stop_reason = "end_turn"
 
     if result_out is not None:
+        result_out["raw_total"] = raw_total
         streamed_text = "".join(streamed_text_parts)
         if parsed is not None:
             if text_block_open and parsed.tool_calls and not parsed.text and streamed_text:
@@ -743,6 +822,7 @@ def iter_responses_sse(
     result_out: dict | None = None,
     *,
     request_id: str | None = None,
+    fresh_retry_runner: Callable[[], tuple[str, str]] | None = None,
 ):
     yield _sse_named(
         "response.created",
@@ -755,7 +835,14 @@ def iter_responses_sse(
     parsed: ParsedToolResult | None = None
     raw_total = ""
 
-    for kind, payload in _consume_with_gate(raw_chunks, tools, tool_choice, repair_runner, request_id=request_id):
+    for kind, payload in _consume_with_gate(
+        raw_chunks,
+        tools,
+        tool_choice,
+        repair_runner,
+        request_id=request_id,
+        fresh_retry_runner=fresh_retry_runner,
+    ):
         if kind == "text":
             if not msg_open:
                 yield _sse_named(
@@ -845,6 +932,7 @@ def iter_responses_sse(
         final_res = ParsedToolResult(None, streamed_text)
     if result_out is not None:
         result_out["parsed"] = final_res
+        result_out["raw_total"] = raw_total
     out_tokens = estimate_fn(raw_total)
     yield _sse_named(
         "response.completed",
@@ -924,6 +1012,7 @@ def iter_openai_chat_sse(
     result_out: dict | None = None,
     *,
     request_id: str | None = None,
+    fresh_retry_runner: Callable[[], tuple[str, str]] | None = None,
 ):
     yield _sse_data(
         {
@@ -938,7 +1027,14 @@ def iter_openai_chat_sse(
     parsed: ParsedToolResult | None = None
     raw_total = ""
     streamed_text_parts: list[str] = []
-    for kind, payload in _consume_with_gate(raw_chunks, tools, tool_choice, repair_runner, request_id=request_id):
+    for kind, payload in _consume_with_gate(
+        raw_chunks,
+        tools,
+        tool_choice,
+        repair_runner,
+        request_id=request_id,
+        fresh_retry_runner=fresh_retry_runner,
+    ):
         if kind == "text":
             streamed_text_parts.append(payload)
             yield _sse_data(
@@ -967,6 +1063,7 @@ def iter_openai_chat_sse(
         yield _sse_data({"id": cid, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
 
     if result_out is not None:
+        result_out["raw_total"] = raw_total
         streamed_text = "".join(streamed_text_parts)
         if parsed is not None:
             if streamed_text and parsed.tool_calls and not parsed.text:

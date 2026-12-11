@@ -1764,7 +1764,8 @@ class MuseEngine:
                 raise MuseGenerationError(f"Prompt send unconfirmed ({send_res})")
         t_sent = time.time()
         deadline = t_sent + timeout
-        first_token_deadline = min(deadline, t_sent + 40.0)
+        first_token_deadline = min(deadline, t_sent + 45.0)
+        thinking_first_token_cap = min(deadline, t_sent + 150.0)
         sent, last, stable = "", None, 0
         got_first = False
         stop_seen = False
@@ -1852,6 +1853,10 @@ class MuseEngine:
                 or (not msg_id and cnt <= base_agent and cur == base_text)
             )
             if not cur or same_old:
+                if has_stop:
+                    stop_seen = True
+                    if first_token_deadline < thinking_first_token_cap:
+                        first_token_deadline = thinking_first_token_cap
                 if time.time() - t_sent > 12.0:
                     if page_issue in {"still_sending", "connecting"}:
                         raise MuseGenerationError("Cloud VM connection timed out (Still sending)")

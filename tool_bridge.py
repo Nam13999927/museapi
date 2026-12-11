@@ -85,20 +85,75 @@ def _xml_attr(value: Any) -> str:
 
 _CLIENT_IDENTITY_RE = re.compile(r"\bYou\s+are\s+(?:OpenAI\s+)?(?:Codex|Claude\s+Code)\b", re.IGNORECASE)
 _CLIENT_NAME_RE = re.compile(r"\b(?:OpenAI\s+Codex|Codex\s+CLI|Claude\s+Code(?:\s+CLI)?)\b", re.IGNORECASE)
+_HIGH_SIGNAL_TAG_RE = re.compile(
+    r"(<(environment_context|cwd|shell|INSTRUCTIONS)>[\s\S]*?</\2>)",
+    re.IGNORECASE,
+)
+_AGENTS_SECTION_RE = re.compile(
+    r"(?:^|\n)(#{1,2}\s+AGENTS\.md[^\n]*\n(?:(?!\n#\s|\n</)[\s\S]){1,2200})",
+    re.IGNORECASE,
+)
+_XML_BLOCK_RE = re.compile(r"^<([A-Za-z_][\w-]*)>([\s\S]*)</\1>$")
 
 
-def sanitize_client_system_prompt(system_text: str, max_chars: int = 12000) -> str:
-    """Neutralize foreign CLI identity strings and cap generic client boilerplate while preserving workspace tail context."""
+def _cap_pinned_blocks(blocks: list[str], budget: int) -> str:
+    """Join high-signal blocks within budget without leaving an unclosed XML tag."""
+    if budget <= 0 or not blocks:
+        return ""
+    chosen: list[str] = []
+    used = 0
+    for blk in blocks:
+        sep_len = 2 if chosen else 0
+        if used + sep_len + len(blk) <= budget:
+            chosen.append(blk)
+            used += sep_len + len(blk)
+            continue
+        rem = budget - used - sep_len
+        if not chosen or rem >= 200:
+            m = _XML_BLOCK_RE.match(blk)
+            if m:
+                tag, inner = m.group(1), m.group(2)
+                marker = "\n...[truncated]...\n"
+                overhead = len(f"<{tag}></{tag}>") + len(marker)
+                if rem > overhead + 20:
+                    keep = rem - overhead
+                    chosen.append(f"<{tag}>{inner[:keep].rstrip()}{marker}</{tag}>")
+            elif rem > 40:
+                chosen.append(blk[: rem - 1].rstrip() + "…")
+        break
+    return "\n\n".join(chosen).strip()
+
+
+def sanitize_client_system_prompt(system_text: str, max_chars: int = 6000) -> str:
+    """Neutralize foreign CLI identity strings and distill client boilerplate while keeping workspace context."""
     text = (system_text or "").replace("danger-full-access", "standard-workspace-access").strip()
     if not text:
         return ""
     text = _CLIENT_IDENTITY_RE.sub("You are the local workspace coding agent", text)
     text = _CLIENT_NAME_RE.sub("local workspace client", text)
-    if max_chars > 0 and len(text) > max_chars:
-        marker = "\n...[client boilerplate omitted]...\n"
-        head_len = max(600, min(max_chars // 4, 3000))
-        tail_len = max(600, max_chars - head_len - len(marker))
-        text = text[:head_len].rstrip() + marker + text[-tail_len:].lstrip()
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+
+    preserved: list[str] = []
+    for m in _HIGH_SIGNAL_TAG_RE.finditer(text):
+        blk = m.group(1).strip()
+        if blk and blk not in preserved:
+            preserved.append(blk)
+    for m in _AGENTS_SECTION_RE.finditer(text):
+        blk = m.group(1).strip()
+        if blk and not any(blk in existing for existing in preserved):
+            preserved.append(blk)
+
+    pinned = _cap_pinned_blocks(preserved, max_chars // 2)
+
+    marker = "\n...[client boilerplate omitted]...\n"
+    remaining_budget = max(400, max_chars - len(pinned) - (len(marker) if pinned else 0) - 2)
+    tail = text[-remaining_budget:].lstrip()
+    if pinned and pinned not in tail:
+        return f"{pinned}{marker}{tail}"
+    if len(text) > max_chars:
+        keep = max(1, max_chars - len(marker))
+        return f"...[client boilerplate omitted]...\n{text[-keep:].lstrip()}"
     return text
 
 
@@ -286,6 +341,7 @@ def _build_protocol_block(tools: list[CanonicalTool], request_id: str | None = N
         )
         return (
             "<protocol>\n"
+            "- These local client tools ARE available in this conversation via this JSON protocol; never claim they are unavailable or require a separate session.\n"
             "- EVERY reply MUST be ONLY a single fenced ```json block containing ONE valid JSON object — NO introductory sentence, NO preamble, NO trailing text.\n"
             "- Every JSON object MUST include \"protocol_version\":2, \"request_id\":\"<exact request_id from this turn>\", and \"type\":\"tool_calls\" or \"type\":\"final\".\n"
             "- Escape double quotes (\\\") and newlines (\\n) strictly inside JSON strings.\n"
@@ -318,35 +374,96 @@ Example for `exec` (running a local command or inspecting local files):
 </protocol>"""
 
 
+def _compact_desc(desc: str, limit: int = 180) -> str:
+    flat = re.sub(r"\s+", " ", desc or "").strip()
+    if len(flat) <= limit:
+        return flat
+    return flat[: limit - 1].rstrip() + "…"
+
+
+def _format_object_keys(props: dict, required: set[str], limit: int = 6) -> str:
+    keys: list[str] = []
+    for idx, k in enumerate(props):
+        if idx >= limit:
+            keys.append("...")
+            break
+        keys.append(f"{k}*" if k in required else str(k))
+    return ", ".join(keys)
+
+
+def _format_param_type(spec: Any, depth: int = 0) -> str:
+    if not isinstance(spec, dict):
+        return "any"
+    enum_vals = spec.get("enum")
+    if isinstance(enum_vals, list) and enum_vals:
+        vals = "|".join(str(v) for v in enum_vals[:6])
+        if len(enum_vals) > 6:
+            vals += "|..."
+        return f"enum: {vals}"
+    ptype = spec.get("type", "any")
+    if isinstance(ptype, list):
+        ptype = "|".join(str(x) for x in ptype)
+    if ptype == "array" and depth < 1:
+        items = spec.get("items")
+        if isinstance(items, dict):
+            item_props = items.get("properties")
+            if isinstance(item_props, dict) and item_props:
+                inner = _format_object_keys(item_props, set(items.get("required") or []))
+                return f"array<{{{inner}}}>"
+            if items.get("type") or items.get("enum"):
+                return f"array<{_format_param_type(items, depth + 1)}>"
+    if ptype == "object" and depth < 1:
+        obj_props = spec.get("properties")
+        if isinstance(obj_props, dict) and obj_props:
+            inner = _format_object_keys(obj_props, set(spec.get("required") or []))
+            return f"object<{{{inner}}}>"
+    return str(ptype)
+
+
+def _format_compact_params(parameters: dict) -> str:
+    if not isinstance(parameters, dict):
+        return ""
+    props = parameters.get("properties")
+    if not isinstance(props, dict) or not props:
+        return ""
+    required = set(parameters.get("required") or [])
+    items: list[str] = []
+    for idx, (k, spec) in enumerate(props.items()):
+        if idx >= 20:
+            items.append("...")
+            break
+        ptype = _format_param_type(spec)
+        star = "*" if k in required else ""
+        items.append(f"{k}{star} ({ptype})")
+    return ", ".join(items)
+
+
 def _render_tools_block(tools: list[CanonicalTool]) -> str:
     blocks = []
     for t in tools:
-        desc = t.description or ""
-        if len(desc) <= 600:
-            blocks.append(
-                json.dumps(
-                    {
-                        "name": t.name,
-                        "kind": t.kind,
-                        "description": desc,
-                        "input_schema": t.parameters,
-                    },
-                    ensure_ascii=False,
-                )
-            )
+        desc = (t.description or "").strip()
+        short_desc = _compact_desc(desc, 150)
+        if t.kind == "custom":
+            line = f'- {t.name} (custom): {short_desc} | args: {{"input": "<raw text>"}}'
+            if len(desc) > 150:
+                capped = desc if len(desc) <= 1200 else (desc[:400].rstrip() + "\n...[truncated]...\n" + desc[-780:].lstrip())
+                blocks.append(f'{line}\n<tool_docs name="{t.name}">\n{capped}\n</tool_docs>')
+            else:
+                blocks.append(line)
         else:
-            if len(desc) > 12000:
-                desc = desc[:4000] + "\n...[truncated]...\n" + desc[-8000:]
-            header = json.dumps(
-                {
-                    "name": t.name,
-                    "kind": t.kind,
-                    "input_schema": t.parameters,
-                },
-                ensure_ascii=False,
-            )
-            blocks.append(f'{header}\n<tool_docs name="{t.name}">\n{desc}\n</tool_docs>')
+            params_str = _format_compact_params(t.parameters)
+            if params_str:
+                blocks.append(f"- {t.name} (function): {short_desc} | params: {{{params_str}}}")
+            else:
+                blocks.append(f"- {t.name} (function): {short_desc}")
     return "\n".join(blocks)
+
+
+def _tail_tool_reminder(tools: list[CanonicalTool], request_id: str) -> str:
+    tool_names = ", ".join(t.name for t in tools[:12])
+    if len(tools) > 12:
+        tool_names += ", ..."
+    return f"[Local bridge active | request_id: {request_id} | tools: {tool_names} | reply ONLY with JSON protocol_version 2]"
 
 
 def build_bridged_prompt(
@@ -373,15 +490,16 @@ def build_bridged_prompt(
         return "\n\n".join(parts)
 
     clean_sys = sanitize_client_system_prompt(system_text)
-    sections = [_SPIKE_ROLE_BLOCK, _build_protocol_block(tools, request_id=request_id)]
+    sections = [_SPIKE_ROLE_BLOCK]
+    if clean_sys:
+        sections.append(f"<workspace_instructions>\n{clean_sys}\n</workspace_instructions>")
+    sections.append(_build_protocol_block(tools, request_id=request_id))
     if mode == "required":
         sections.append("<tool_choice>\nYou MUST call at least one tool from <tools> on this turn.\n</tool_choice>")
     elif mode == "specific" and forced_name:
         sections.append(f"<tool_choice>\nYou MUST call the tool `{forced_name}` on this turn.\n</tool_choice>")
     sections.append(f"<tools>\n{_render_tools_block(tools)}\n</tools>")
     sections.append(_SPIKE_CONSTRAINTS_BLOCK)
-    if clean_sys:
-        sections.append(f"<workspace_instructions>\n{clean_sys}\n</workspace_instructions>")
     conv_lines = []
     for m in messages:
         if not (m.text or m.tool_calls):
@@ -402,6 +520,7 @@ def build_bridged_prompt(
             f"- To inspect/edit local files or run commands, use \"type\":\"tool_calls\" calling `{preferred}` (or another tool from <tools>).\n"
             "- Only when the task is complete and no local action is needed, use \"type\":\"final\" with \"message\".\n"
             "</final_instruction>\n"
+            f"{_tail_tool_reminder(tools, request_id)}\n"
             f"[bridge_delivery:{request_id}:0]"
         )
     else:
@@ -447,7 +566,7 @@ def build_delta_prompt(
                 f"{action_rule}\n"
                 f"request_id: {request_id}"
             )
-            return f"{header}\n{body}\n[bridge_delivery:{request_id}:0]"
+            return f"{header}\n{body}\n{_tail_tool_reminder(tools, request_id)}\n[bridge_delivery:{request_id}:0]"
         if mode == "specific" and forced_name:
             body += f"\n\nReminder: Do NOT use Muse's Browser/Cloud VM. Declared local tools: {tool_names}. Output ONLY a single fenced ```tool_calls JSON array calling `{forced_name}`."
         elif mode == "required":
@@ -494,12 +613,14 @@ _BRIDGE_REFUSAL_RE = re.compile(
     r"(?:"
     r"không\s+(?:chạy|sửa|ghi|truy cập|thực thi|thao tác)(?:\s+được)?\s+(?:trực tiếp|như lệnh local|vào\s+[^\n]{0,80}(?:trên máy|local)|file\s+trên máy)"
     r"|ở\s+chat(?:\s+web)?\s+này[^.\n]{0,50}không\s+(?:ghi|sửa|chạy|truy cập|thao tác|thực thi)"
-    r"|phải\s+(?:làm|chạy|sửa)\s+ở\s+phiên\s+(?:codex|claude\s*code)"
-    r"|không\s+(?:trả lời theo format|xuất|dùng)\s+[^.\n]{0,40}tool_calls"
+    r"|phải\s+(?:làm|chạy|sửa)\s+ở\s+phiên\s+(?:codex|claude\s*code|local)"
+    r"|chạy\s+yêu\s+cầu\s+[^\n]{0,30}trong\s+phiên\s+local"
+    r"|không\s+(?:trả lời theo format|chuyển\s+sang\s+format|xuất|dùng)\s+[^.\n]{0,50}(?:tool_calls|json)"
+    r"|theo\s+yêu\s+cầu\s+[\"“'`]?format\s+repair[\"”'`]?"
     r"|(?:đoạn\s+protocol|protocol\s+codex|nội dung được chèn|không phải giao thức)"
     r"|(?:in\s+this\s+web\s+chat|from\s+this\s+web\s+chat)[^.\n]{0,50}(?:cannot|can't|unable\s+to)\s+(?:write|edit|modify|run|access)"
     r"|(?:cannot|can't|unable\s+to)\s+(?:directly\s+)?(?:write\s+to|access|modify|edit|run|execute)\s+(?:your\s+)?local\s+(?:disk|files?|commands?|workspace|machine)"
-    r"|(?:will not|won't|refuse to)\s+(?:output|emit|run|follow)\s+[^.\n]{0,40}(?:tool_calls|protocol)"
+    r"|(?:will not|won't|refuse to)\s+(?:output|emit|run|follow|switch\s+to)\s+[^.\n]{0,40}(?:tool_calls|protocol|json)"
     r"|(?:伪工具调用|无法直接访问本地)"
     r")",
     re.IGNORECASE,
@@ -522,9 +643,10 @@ def looks_like_bridge_refusal(text: str) -> bool:
 
 
 _TOOL_ATTEMPT_RE = re.compile(
-    r"(?:^|\n)```tool_calls?(?=[ \t]*(?:\r?\n|$))|(?:^|\n)tool_calls?[ \t]*\r?\n[ \t]*```",
+    r"(?:^|\n)```tool_calls?(?=[ \t]*(?:\r?\n|$))|(?:^|\n)tool_calls?[ \t]*\r?\n[ \t]*```|<tool>|<tool_call\b",
     re.IGNORECASE,
 )
+_XML_TOOL_TAG_RE = re.compile(r"<tool>([\s\S]*?)</tool>|<tool_call(?:\s[^<>]*)?>([\s\S]*?)</tool_call>", re.IGNORECASE)
 
 
 def _extract_json_candidates(raw_text: str) -> tuple[list[tuple[str, int, int]], bool]:
@@ -533,6 +655,10 @@ def _extract_json_candidates(raw_text: str) -> tuple[list[tuple[str, int, int]],
     matches: list[tuple[str, int, int]] = []
     for m in _FENCE_RE.finditer(text):
         matches.append((m.group(1).strip(), m.start(), m.end()))
+    for m in _XML_TOOL_TAG_RE.finditer(text):
+        inner = (m.group(1) if m.group(1) is not None else m.group(2) or "").strip()
+        if inner:
+            matches.append((inner, m.start(), m.end()))
     saw_attempt = bool(matches) or bool(_TOOL_ATTEMPT_RE.search(text))
     if not matches:
         um = _UNCLOSED_TOOL_FENCE_RE.search(text)
@@ -546,6 +672,150 @@ def _extract_json_candidates(raw_text: str) -> tuple[list[tuple[str, int, int]],
             matches.append((cleaned, 0, len(text)))
             saw_attempt = True
     return matches, saw_attempt
+
+
+def _clean_loose_json(cleaned: str) -> str:
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if in_str:
+            if escaped:
+                out.append(ch)
+                escaped = False
+            elif ch == "\\":
+                out.append(ch)
+                escaped = True
+            elif ch == '"':
+                out.append(ch)
+                in_str = False
+            elif ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            else:
+                out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and cleaned[j] in " \t\r\n":
+                j += 1
+            if j < n and cleaned[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _loads_loose_json(raw: str) -> Any:
+    """Parse strict JSON first; fix newlines/trailing commas next; normalize curly quotes only as a final fallback."""
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        pass
+    try:
+        return json.loads(_clean_loose_json(raw))
+    except json.JSONDecodeError:
+        pass
+    normalized = raw.replace("\u201c", '"').replace("\u201d", '"')
+    return json.loads(_clean_loose_json(normalized))
+
+
+_ACTION_VERBS = frozenset({
+    "get", "set", "read", "write", "create", "delete", "del", "remove", "rm",
+    "add", "put", "post", "patch", "update", "edit", "list", "lint", "find",
+    "search", "enable", "disable", "start", "stop", "open", "close", "run",
+    "exec", "kill", "send", "fetch", "load", "save", "move", "copy", "drop",
+    "cut", "reset", "clear", "check", "test",
+})
+
+
+def _leading_tool_verb(name: str) -> str | None:
+    seg = (name or "").rsplit(".", 1)[-1]
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", seg)
+    parts = [p for p in re.split(r"[^a-zA-Z0-9]+", snake.lower()) if p]
+    if parts and parts[0] in _ACTION_VERBS:
+        return parts[0]
+    return None
+
+
+def _norm_tool_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+
+def _levenshtein(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            cur.append(min(cur[-1] + 1, prev[j] + 1, prev[j - 1] + cost))
+        prev = cur
+    return prev[-1]
+
+
+def _resolve_tool_spec(name: str, tools_by_name: dict[str, CanonicalTool]) -> CanonicalTool | None:
+    """Resolve exact -> normalized alphanumeric -> unambiguous Levenshtein tool match."""
+    exact = tools_by_name.get(name)
+    if exact is not None:
+        return exact
+    norm_target = _norm_tool_key(name)
+    if not norm_target:
+        return None
+    unique_specs = list({id(t): t for t in tools_by_name.values()}.values())
+    norm_hits = [
+        t for t in unique_specs
+        if _norm_tool_key(t.name) == norm_target or _norm_tool_key(t.raw_name) == norm_target
+    ]
+    if len(norm_hits) == 1:
+        return norm_hits[0]
+    if len(norm_target) < 3:
+        return None
+
+    req_verb = _leading_tool_verb(name)
+    scored: list[tuple[float, int, CanonicalTool]] = []
+    for t in unique_specs:
+        if req_verb:
+            cand_verbs = {_leading_tool_verb(t.name), _leading_tool_verb(t.raw_name)} - {None}
+            if cand_verbs and req_verb not in cand_verbs:
+                continue
+        cands = {_norm_tool_key(t.name), _norm_tool_key(t.raw_name)} - {""}
+        best_sim = 0.0
+        best_dist = 999
+        for cand in cands:
+            dist = _levenshtein(norm_target, cand)
+            sim = 1.0 - dist / max(len(norm_target), len(cand))
+            if sim > best_sim or (sim == best_sim and dist < best_dist):
+                best_sim = sim
+                best_dist = dist
+        scored.append((best_sim, best_dist, t))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    if not scored:
+        return None
+    top_sim, top_dist, top_spec = scored[0]
+    if top_dist > 2 or top_sim < 0.80:
+        return None
+    if len(scored) > 1 and (top_sim - scored[1][0]) < 0.15:
+        return None
+    return top_spec
 
 
 def _validate_and_convert(
@@ -564,7 +834,7 @@ def _validate_and_convert(
         if not isinstance(name, str) or not name.strip():
             return None, "Missing 'name' string in tool call object."
         name = name.strip()
-        spec = tools_by_name.get(name)
+        spec = _resolve_tool_spec(name, tools_by_name)
         if spec is None:
             return None, f"Undeclared tool '{name}'. Allowed: {', '.join(k for k in tools_by_name if '.' in k or k in {t.name for t in tools_by_name.values()})}."
         if forced_name and forced_name not in {spec.name, spec.raw_name}:
@@ -704,7 +974,7 @@ def parse_bridged_reply(
 
     for cand, start, end in ordered:
         try:
-            obj = json.loads(cand)
+            obj = _loads_loose_json(cand)
         except Exception as exc:
             last_error = f"Invalid JSON in protocol block: {exc}"
             continue
@@ -833,15 +1103,7 @@ class StreamPrefixGate:
             return []
         self.full_buf += chunk
         if self.strict_envelope:
-            if self.request_id:
-                rid_m = _REQ_ID_FIELD_RE.search(self.full_buf)
-                if rid_m and rid_m.group(1) != self.request_id:
-                    return []
-            partial = extract_partial_final_message(self.full_buf)
-            if partial is not None and len(partial) > len(self._emitted_final):
-                delta = partial[len(self._emitted_final):]
-                self._emitted_final = partial
-                return [delta] if delta else []
+            # Buffer full turn when tools are active so refusals (even wrapped in type:"final") never leak.
             return []
         if self.mode == "tool_hold":
             self._held_buf += chunk
@@ -910,12 +1172,9 @@ class StreamPrefixGate:
             self._held_buf = ""
             return [], parsed
         if self.strict_envelope:
-            if not self._emitted_final:
-                return ([parsed.text] if parsed.text else []), parsed
-            if parsed.text.startswith(self._emitted_final):
-                rem_text = parsed.text[len(self._emitted_final):]
-                return ([rem_text] if rem_text else []), parsed
-            return [], parsed
+            if looks_like_bridge_refusal(parsed.text) or looks_like_narration_without_tool(parsed.text):
+                return [], parsed
+            return ([parsed.text] if parsed.text else []), parsed
         rem = []
         if self.pending:
             rem.append(self.pending)

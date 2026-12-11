@@ -24,6 +24,7 @@ from services.chat_gateway import (
     prepare_bridged_turn,
     sse_event,
     sse_json,
+    sse_with_keepalive,
     stream_bridged_capture,
     usage_headers,
     want_usage,
@@ -62,12 +63,7 @@ def create_router(rt) -> tuple[APIRouter, dict]:
             if not parsed.messages and not parsed.images:
                 raise HTTPException(400, "messages cannot be empty")
 
-            ref_images = (
-                await asyncio.to_thread(rt._prepare_reference_images, parsed.images)
-                if parsed.images
-                else []
-            )
-            ctx = prepare_bridged_turn(rt, parsed, req.model, timeout=req.timeout, ref_images=ref_images)
+            ctx = await asyncio.to_thread(prepare_bridged_turn, rt, parsed, req.model, timeout=req.timeout)
             cid = "chatcmpl-" + uuid.uuid4().hex[:24]
             created = int(time.time())
             want = want_usage(req.stream_options)
@@ -87,6 +83,13 @@ def create_router(rt) -> tuple[APIRouter, dict]:
                             if parsed.tools
                             else None
                         )
+                        fresh_retry = (
+                            rt._make_fresh_retry_runner(
+                                parsed, ctx.acc, ctx.timeout, ctx.meta, ref_images=ctx.ref_images
+                            )
+                            if ctx.request_id and hasattr(rt, "_make_fresh_retry_runner")
+                            else None
+                        )
                         result_out: dict = {}
                         yield from iter_openai_chat_sse(
                             cid,
@@ -101,6 +104,7 @@ def create_router(rt) -> tuple[APIRouter, dict]:
                             repair_runner=repair,
                             result_out=result_out,
                             request_id=ctx.request_id,
+                            fresh_retry_runner=fresh_retry,
                         )
                         final_parsed = result_out.get("parsed") or parse_bridged_reply(
                             "".join(raw_out), parsed.tools, tool_choice=parsed.tool_choice, request_id=ctx.request_id
@@ -125,7 +129,7 @@ def create_router(rt) -> tuple[APIRouter, dict]:
                         yield sse_json({"error": {"message": f"Internal error: {exc}", "type": "server_error", "code": 500}})
 
                 return StreamingResponse(
-                    sync_stream(),
+                    sse_with_keepalive(sync_stream()),
                     media_type="text/event-stream",
                     headers=usage_headers(rt.CFG, SSE_HEADERS),
                 )
@@ -271,12 +275,7 @@ def create_router(rt) -> tuple[APIRouter, dict]:
             if not parsed.messages and not parsed.images:
                 raise HTTPException(400, "input cannot be empty")
 
-            ref_images = (
-                await asyncio.to_thread(rt._prepare_reference_images, parsed.images)
-                if parsed.images
-                else []
-            )
-            ctx = prepare_bridged_turn(rt, parsed, req.model, timeout=req.timeout, ref_images=ref_images)
+            ctx = await asyncio.to_thread(prepare_bridged_turn, rt, parsed, req.model, timeout=req.timeout)
             rid = "resp_" + uuid.uuid4().hex[:24]
             mid = "msg_" + uuid.uuid4().hex[:24]
             created = int(time.time())
@@ -296,6 +295,13 @@ def create_router(rt) -> tuple[APIRouter, dict]:
                             if parsed.tools
                             else None
                         )
+                        fresh_retry = (
+                            rt._make_fresh_retry_runner(
+                                parsed, ctx.acc, ctx.timeout, ctx.meta, ref_images=ctx.ref_images
+                            )
+                            if ctx.request_id and hasattr(rt, "_make_fresh_retry_runner")
+                            else None
+                        )
                         result_out: dict = {}
                         yield from iter_responses_sse(
                             rid,
@@ -310,6 +316,7 @@ def create_router(rt) -> tuple[APIRouter, dict]:
                             repair_runner=repair,
                             result_out=result_out,
                             request_id=ctx.request_id,
+                            fresh_retry_runner=fresh_retry,
                         )
                         final_parsed = result_out.get("parsed") or parse_bridged_reply(
                             "".join(raw_out), parsed.tools, tool_choice=parsed.tool_choice, request_id=ctx.request_id
@@ -318,7 +325,7 @@ def create_router(rt) -> tuple[APIRouter, dict]:
                             "%s done: reuse=%s raw_len=%d tool_calls=%d repair=%s",
                             parsed.protocol,
                             bool(ctx.reuse_url),
-                            sum(len(x) for x in raw_out),
+                            len(result_out.get("raw_total", "")) or sum(len(x) for x in raw_out),
                             len(final_parsed.tool_calls or []),
                             bool(final_parsed.repair_error),
                         )
@@ -352,7 +359,7 @@ def create_router(rt) -> tuple[APIRouter, dict]:
                         })
 
                 return StreamingResponse(
-                    sync_stream(),
+                    sse_with_keepalive(sync_stream()),
                     media_type="text/event-stream",
                     headers=usage_headers(rt.CFG, SSE_HEADERS),
                 )

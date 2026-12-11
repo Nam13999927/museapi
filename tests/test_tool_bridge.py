@@ -313,6 +313,12 @@ class ToolBridgeTests(unittest.TestCase):
         self.assertTrue(looks_like_bridge_refusal(
             "In this web chat I cannot write to your local workspace directly."
         ))
+        self.assertTrue(looks_like_bridge_refusal(
+            "Không Nam, mình vẫn không chuyển sang format JSON/`tool_calls` theo yêu cầu \"format repair\" đó."
+        ))
+        self.assertTrue(looks_like_bridge_refusal(
+            "Bạn chạy yêu cầu fix trong phiên local đang mở `G:\\wireguardcustom`, rồi gửi output qua đây."
+        ))
 
     def test_strict_envelope_prompt_framing_sanitizes_client_identity_and_renders_xml_tool_results(self):
         from tool_bridge import new_request_id, sanitize_client_system_prompt
@@ -341,11 +347,15 @@ class ToolBridgeTests(unittest.TestCase):
         self.assertIn("<constraints>", prompt)
         self.assertIn(f"request_id: {rid}", prompt)
         self.assertIn(f"[bridge_delivery:{rid}:0]", prompt)
+        self.assertIn("[Local bridge active", prompt)
         self.assertIn('<tool_result tool="Read" call_id="c1">', prompt)
-        self.assertLess(prompt.index("<protocol>"), prompt.index("<workspace_instructions>"))
+        # Dual placement: workspace_instructions sits above protocol so protocol/tools stay recent
+        self.assertLess(prompt.index("<workspace_instructions>"), prompt.index("<protocol>\n"))
+        self.assertLess(prompt.index("</conversation>"), prompt.index("[Local bridge active"))
 
         delta = build_delta_prompt([CanonicalMessage(role="tool", text="ok", tool_call_id="c2", tool_name="Read")], self.tools, request_id=rid)
         self.assertIn(f"request_id: {rid}", delta)
+        self.assertIn("[Local bridge active", delta)
         self.assertIn(f"[bridge_delivery:{rid}:0]", delta)
         self.assertIn('"type":"final"', delta)
         self.assertIn('<tool_result tool="Read" call_id="c2">', delta)
@@ -400,23 +410,34 @@ class ToolBridgeTests(unittest.TestCase):
             'Xin "chào"\nNam',
         )
 
-        # Final envelope streams message deltas live without leaking JSON syntax
+        # Full-turn buffering: feed() holds silently until finalize() verifies non-refusal final envelope
         raw_final = f'```json\n{{"protocol_version":2,"request_id":"{rid}","type":"final","message":"Đã xong \\"P0\\"\\nTest pass."}}\n```'
-        gate = StreamPrefixGate(tools_active=True, strict_envelope=True)
+        gate = StreamPrefixGate(tools_active=True, strict_envelope=True, request_id=rid)
         emitted = []
         for i in range(0, len(raw_final), 5):
             emitted.extend(gate.feed(raw_final[i : i + 5]))
+        self.assertEqual(emitted, [])
         tail, parsed = gate.finalize(self.tools, request_id=rid)
         joined = "".join(emitted + tail)
         self.assertEqual(joined, 'Đã xong "P0"\nTest pass.')
         self.assertNotIn("protocol_version", joined)
         self.assertIsNone(parsed.tool_calls)
         self.assertIsNone(parsed.repair_error)
-        self.assertTrue(len(emitted) > 0)
+
+        # Refusal wrapped INSIDE type:"final" must also return [] from feed and finalize
+        wrapped_refusal = f'```json\n{{"protocol_version":2,"request_id":"{rid}","type":"final","message":"Ở chat web này mình không ghi được vào G:\\\\wireguardcustom"}}\n```'
+        gate_wrap = StreamPrefixGate(tools_active=True, strict_envelope=True, request_id=rid)
+        leaked_wrap = []
+        for i in range(0, len(wrapped_refusal), 7):
+            leaked_wrap.extend(gate_wrap.feed(wrapped_refusal[i : i + 7]))
+        tail_wrap, parsed_wrap = gate_wrap.finalize(self.tools, request_id=rid)
+        self.assertEqual(leaked_wrap, [])
+        self.assertEqual(tail_wrap, [])
+        self.assertIn("không ghi được", parsed_wrap.text)
 
         # Plain-text refusal is completely held (zero leaked chunks) and flagged for repair
         refusal = "Mình hiểu bạn muốn sửa thẳng, nhưng ở chat web này mình không ghi được vào G:\\wireguardcustom trên máy bạn."
-        gate2 = StreamPrefixGate(tools_active=True, strict_envelope=True)
+        gate2 = StreamPrefixGate(tools_active=True, strict_envelope=True, request_id=rid)
         leaked = []
         for i in range(0, len(refusal), 7):
             leaked.extend(gate2.feed(refusal[i : i + 7]))
@@ -439,6 +460,156 @@ class ToolBridgeTests(unittest.TestCase):
         res = parse_bridged_reply(unclosed_json, self.tools, request_id=rid)
         self.assertIsNone(res.repair_error)
         self.assertEqual(res.tool_calls[0].arguments["file_path"], "a.py")
+
+    def test_compact_tool_manifest_loose_json_xml_tags_and_fuzzy_tool_resolution(self):
+        from tool_bridge import _render_tools_block
+
+        # 1. Compact manifest shrinks 14 tools with long descriptions to < 4500 chars
+        many_tools = [
+            CanonicalTool(
+                name=f"tool_{i}",
+                description=("Detailed tool documentation sentence. " * 20).strip(),
+                parameters={"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]},
+            )
+            for i in range(13)
+        ] + [
+            CanonicalTool(
+                name="exec",
+                kind="custom",
+                description=("Run local command with await tools.exec_command({cmd: ...}); " * 40).strip(),
+                parameters={"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"]},
+            )
+        ]
+        manifest = _render_tools_block(many_tools)
+        self.assertLess(len(manifest), 4500)
+        self.assertIn("path* (string)", manifest)
+        self.assertIn('<tool_docs name="exec">', manifest)
+
+        # 2. Loose JSON (trailing comma, smart quotes, raw newline inside string) & <tool> tag
+        rid = "babe12345678"
+        loose_reply = (
+            "<tool>\n"
+            f'{{"protocol_version":2,"request_id":"{rid}","type":"tool_calls","calls":[{{"id":"c1","name":"Read","arguments":{{"file_path":\u201ca.py\u201d,}},}},]}}\n'
+            "</tool>"
+        )
+        res_loose = parse_bridged_reply(loose_reply, self.tools, request_id=rid)
+        self.assertIsNone(res_loose.repair_error)
+        self.assertEqual(res_loose.tool_calls[0].arguments["file_path"], "a.py")
+
+        # 3. Fuzzy tool resolution: normalized match & unambiguous Levenshtein match
+        pair_tools = [
+            CanonicalTool(name="read_file", raw_name="read_file", parameters={"type": "object", "required": ["path"]}),
+            CanonicalTool(name="write_file", raw_name="write_file", parameters={"type": "object", "required": ["path"]}),
+            CanonicalTool(name="apply_patch", raw_name="apply_patch", kind="custom", parameters={"type": "object", "required": ["input"]}),
+        ]
+        res_norm = parse_bridged_reply(
+            f'```json\n{{"protocol_version":2,"request_id":"{rid}","type":"tool_calls","calls":[{{"id":"c2","name":"apply-patch","arguments":{{"input":"patch"}}}}]}}\n```',
+            pair_tools,
+            request_id=rid,
+        )
+        self.assertIsNone(res_norm.repair_error)
+        self.assertEqual(res_norm.tool_calls[0].name, "apply_patch")
+
+        res_fuzzy = parse_bridged_reply(
+            f'```json\n{{"protocol_version":2,"request_id":"{rid}","type":"tool_calls","calls":[{{"id":"c3","name":"read_fil","arguments":{{"path":"x.py"}}}}]}}\n```',
+            pair_tools,
+            request_id=rid,
+        )
+        self.assertIsNone(res_fuzzy.repair_error)
+        self.assertEqual(res_fuzzy.tool_calls[0].name, "read_file")
+
+        # Ambiguous name equally close to read_file and write_file must be rejected
+        res_ambig = parse_bridged_reply(
+            f'```json\n{{"protocol_version":2,"request_id":"{rid}","type":"tool_calls","calls":[{{"id":"c4","name":"rit_file","arguments":{{"path":"x.py"}}}}]}}\n```',
+            pair_tools,
+            request_id=rid,
+        )
+        self.assertIsNone(res_ambig.tool_calls)
+        self.assertIsNotNone(res_ambig.repair_error)
+
+    def test_sanitize_preserves_nested_environment_context_tags(self):
+        from tool_bridge import sanitize_client_system_prompt
+
+        sys_txt = (
+            "<environment_context><cwd>G:\\wireguardcustom</cwd><shell>powershell</shell></environment_context>\n"
+            + ("generic boilerplate line\n" * 400)
+        )
+        cleaned = sanitize_client_system_prompt(sys_txt, max_chars=2000)
+        self.assertIn("<cwd>G:\\wireguardcustom</cwd>", cleaned)
+        self.assertIn("<shell>powershell</shell></environment_context>", cleaned)
+
+    def test_loose_json_preserves_curly_quotes_and_cross_verb_fuzzy_blocked(self):
+        from tool_bridge import _render_tools_block, sanitize_client_system_prompt
+
+        rid = "feed1234abcd"
+        # 1. Curly quotes inside JSON string must survive when raw newline / trailing comma triggers loose fallback
+        raw_curly = (
+            f'```json\n{{"protocol_version":2,"request_id":"{rid}","type":"final",'
+            '"message":"Line 1\nVí dụ: \u201cxin chào\u201d",}\n```'
+        )
+        res_curly = parse_bridged_reply(raw_curly, self.tools, request_id=rid)
+        self.assertIsNone(res_curly.repair_error)
+        self.assertEqual(res_curly.text, 'Line 1\nVí dụ: “xin chào”')
+
+        # 2. Compact schema preserves enum, array<{...}>, array<type>, and object<{...}>
+        rich_tool = CanonicalTool(
+            name="edit_plan",
+            description="Edit items",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["fast", "safe"]},
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}, "text": {"type": "string"}},
+                            "required": ["path"],
+                        },
+                    },
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "meta": {"type": "object", "properties": {"author": {"type": "string"}}, "required": ["author"]},
+                },
+                "required": ["mode", "edits"],
+            },
+        )
+        manifest = _render_tools_block([rich_tool])
+        self.assertIn("mode* (enum: fast|safe)", manifest)
+        self.assertIn("edits* (array<{path*, text}>)", manifest)
+        self.assertIn("tags (array<string>)", manifest)
+        self.assertIn("meta (object<{author*}>)", manifest)
+
+        # 3. Cross-verb fuzzy match (get_account vs set_account) must be rejected
+        verb_tools = [
+            CanonicalTool(name="get_account", raw_name="get_account", parameters={"type": "object"}),
+            CanonicalTool(name="get_thread", raw_name="get_thread", parameters={"type": "object"}),
+        ]
+        res_cross = parse_bridged_reply(
+            f'```json\n{{"protocol_version":2,"request_id":"{rid}","type":"tool_calls","calls":[{{"id":"c1","name":"set_account","arguments":{{}}}}]}}\n```',
+            verb_tools,
+            request_id=rid,
+        )
+        self.assertIsNone(res_cross.tool_calls)
+        self.assertIsNotNone(res_cross.repair_error)
+
+        # 4. AGENTS.md preserves ## subsections, and oversized <environment_context> keeps closing tag
+        agents_sys = (
+            "# AGENTS.md instructions for repo\n"
+            "Top rule.\n"
+            "## Sub-section\n"
+            "Keep this subsection.\n"
+            + ("filler line\n" * 300)
+        )
+        cleaned_agents = sanitize_client_system_prompt(agents_sys, max_chars=2400)
+        self.assertIn("## Sub-section", cleaned_agents)
+        self.assertIn("Keep this subsection.", cleaned_agents)
+
+        env_sys = (
+            "<environment_context><cwd>" + ("X" * 1800) + "</cwd></environment_context>\n"
+            + ("filler line\n" * 300)
+        )
+        cleaned_env = sanitize_client_system_prompt(env_sys, max_chars=2400)
+        self.assertIn("</environment_context>", cleaned_env)
 
 
 if __name__ == "__main__":

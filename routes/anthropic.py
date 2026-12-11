@@ -19,6 +19,7 @@ from services.chat_gateway import (
     pace_text,
     prepare_bridged_turn,
     sse_event,
+    sse_with_keepalive,
     stream_bridged_capture,
     usage_headers,
 )
@@ -43,12 +44,7 @@ def create_router(rt) -> tuple[APIRouter, dict]:
             if not parsed.messages and not parsed.images:
                 raise HTTPException(400, "messages cannot be empty")
 
-            ref_images = (
-                await asyncio.to_thread(rt._prepare_reference_images, parsed.images)
-                if parsed.images
-                else []
-            )
-            ctx = prepare_bridged_turn(rt, parsed, req.model, ref_images=ref_images)
+            ctx = await asyncio.to_thread(prepare_bridged_turn, rt, parsed, req.model)
             msg_id = "msg_" + uuid.uuid4().hex[:24]
 
             if req.stream:
@@ -66,6 +62,13 @@ def create_router(rt) -> tuple[APIRouter, dict]:
                             if parsed.tools
                             else None
                         )
+                        fresh_retry = (
+                            rt._make_fresh_retry_runner(
+                                parsed, ctx.acc, ctx.timeout, ctx.meta, ref_images=ctx.ref_images
+                            )
+                            if ctx.request_id and hasattr(rt, "_make_fresh_retry_runner")
+                            else None
+                        )
                         result_out: dict = {}
                         yield from iter_anthropic_sse(
                             msg_id,
@@ -78,6 +81,7 @@ def create_router(rt) -> tuple[APIRouter, dict]:
                             repair_runner=repair,
                             result_out=result_out,
                             request_id=ctx.request_id,
+                            fresh_retry_runner=fresh_retry,
                         )
                         final_parsed = result_out.get("parsed") or parse_bridged_reply(
                             "".join(raw_out), parsed.tools, tool_choice=parsed.tool_choice, request_id=ctx.request_id
@@ -100,7 +104,7 @@ def create_router(rt) -> tuple[APIRouter, dict]:
                         yield sse_event("error", {"type": "error", "error": {"type": "api_error", "message": str(exc)}})
 
                 return StreamingResponse(
-                    sync_stream(),
+                    sse_with_keepalive(sync_stream()),
                     media_type="text/event-stream; charset=utf-8",
                     headers=usage_headers(rt.CFG, SSE_HEADERS),
                 )

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import queue
 import re
+import threading
 import time
 from typing import Any
 
@@ -42,6 +44,58 @@ def sse_json(obj: dict) -> str:
 
 def sse_event(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def sse_with_keepalive(gen, interval: float = 15.0):
+    """Wrap a sync SSE generator and emit ': keepalive\\n\\n' comments during silent periods."""
+    q: queue.Queue = queue.Queue(maxsize=64)
+    cancel = threading.Event()
+
+    def _put(item) -> None:
+        while not cancel.is_set():
+            try:
+                q.put(item, timeout=0.2)
+                return
+            except queue.Full:
+                continue
+
+    def _producer() -> None:
+        try:
+            for item in gen:
+                if cancel.is_set():
+                    break
+                _put(("chunk", item))
+        except Exception as exc:  # noqa: BLE001
+            _put(("err", exc))
+        finally:
+            try:
+                if hasattr(gen, "close"):
+                    gen.close()
+            except Exception:
+                pass
+            _put(("done", None))
+
+    threading.Thread(target=_producer, daemon=True).start()
+    try:
+        while True:
+            try:
+                kind, val = q.get(timeout=interval)
+            except queue.Empty:
+                yield ": keepalive\n\n"
+                continue
+            if kind == "chunk":
+                yield val
+            elif kind == "err":
+                raise val
+            else:
+                break
+    finally:
+        cancel.set()
+        while not q.empty():
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
 
 
 def chat_chunk(cid: str, created: int, model: str, delta: dict, finish: str | None = None) -> dict:
@@ -107,6 +161,22 @@ class BridgedTurnContext:
     est_fn: Any
     meta: dict
     request_id: str | None = None
+    fallback_ref_images: Any = None
+
+
+def _collect_delta_images(parsed: Any, delta_idx: int, max_images: int = 10) -> list[str]:
+    msgs = getattr(parsed, "messages", None) or []
+    if not any(getattr(m, "images", None) for m in msgs):
+        return list(getattr(parsed, "images", None) or [])
+    delta_imgs: list[str] = []
+    for m in msgs[max(0, delta_idx):]:
+        for url in (getattr(m, "images", None) or []):
+            if not url:
+                continue
+            if len(delta_imgs) >= max_images:
+                delta_imgs.pop(0)
+            delta_imgs.append(url)
+    return delta_imgs
 
 
 def prepare_bridged_turn(
@@ -142,8 +212,25 @@ def prepare_bridged_turn(
     if not fallback_prompt.strip() and parsed.images:
         fallback_prompt = "Please analyze the attached image(s)."
 
+    fallback_ref_images = None
     if ref_images is None:
-        ref_images = rt._prepare_reference_images(parsed.images) if parsed.images else []
+        all_imgs = list(getattr(parsed, "images", None) or [])
+        if reuse_url and all_imgs and hasattr(rt, "THREAD_STORE"):
+            matched = rt.THREAD_STORE.match(
+                sys_h,
+                tools_h,
+                msg_hashes,
+                previous_response_id=getattr(parsed, "previous_response_id", None),
+            )
+            if matched is not None:
+                delta_raw = _collect_delta_images(parsed, matched[1])
+                ref_images = rt._prepare_reference_images(delta_raw) if delta_raw else []
+                if delta_raw != all_imgs:
+                    fallback_ref_images = lambda raw=all_imgs: rt._prepare_reference_images(raw)
+            else:
+                ref_images = rt._prepare_reference_images(all_imgs)
+        else:
+            ref_images = rt._prepare_reference_images(all_imgs) if all_imgs else []
     model = rt.resolve_model(raw_model, default=default_model)
     eff_timeout = int(timeout or rt.CFG.chat_timeout)
     prompt_tokens = estimate_tokens(prompt) if rt.CFG.estimate_usage else 0
@@ -167,26 +254,40 @@ def prepare_bridged_turn(
         est_fn=est_fn,
         meta={},
         request_id=req_id,
+        fallback_ref_images=fallback_ref_images,
     )
 
 
 def stream_bridged_capture(rt: Any, ctx: BridgedTurnContext, raw_out: list[str]):
+    kwargs: dict[str, Any] = {
+        "reuse_thread_url": ctx.reuse_url,
+        "reference_images": ctx.ref_images or None,
+        "meta": ctx.meta,
+        "fallback_prompt": ctx.fallback_prompt,
+    }
+    if ctx.fallback_ref_images is not None:
+        kwargs["fallback_reference_images"] = ctx.fallback_ref_images
     for ch in rt._call_chat_stream(
         ctx.cookies,
         ctx.prompt,
         ctx.expires,
         ctx.timeout,
         ctx.acc_id,
-        reuse_thread_url=ctx.reuse_url,
-        reference_images=ctx.ref_images or None,
-        meta=ctx.meta,
-        fallback_prompt=ctx.fallback_prompt,
+        **kwargs,
     ):
         raw_out.append(ch)
         yield ch
 
 
 def execute_bridged_non_stream(rt: Any, ctx: BridgedTurnContext):
+    kwargs: dict[str, Any] = {
+        "reuse_thread_url": ctx.reuse_url,
+        "reference_images": ctx.ref_images or None,
+        "meta": ctx.meta,
+        "fallback_prompt": ctx.fallback_prompt,
+    }
+    if ctx.fallback_ref_images is not None:
+        kwargs["fallback_reference_images"] = ctx.fallback_ref_images
     text = "".join(
         rt._call_chat_stream(
             ctx.cookies,
@@ -194,10 +295,7 @@ def execute_bridged_non_stream(rt: Any, ctx: BridgedTurnContext):
             ctx.expires,
             ctx.timeout,
             ctx.acc_id,
-            reuse_thread_url=ctx.reuse_url,
-            reference_images=ctx.ref_images or None,
-            meta=ctx.meta,
-            fallback_prompt=ctx.fallback_prompt,
+            **kwargs,
         )
     )
     active_tools = tools_enabled(ctx.parsed.tools, ctx.parsed.tool_choice)
@@ -224,10 +322,34 @@ def execute_bridged_non_stream(rt: Any, ctx: BridgedTurnContext):
         text_fixed = parse_bridged_reply(
             fixed, ctx.parsed.tools, tool_choice=ctx.parsed.tool_choice, request_id=ctx.request_id
         )
-        if text_fixed.tool_calls or not text_fixed.repair_error:
+        if text_fixed.tool_calls or (not text_fixed.repair_error and not looks_like_bridge_refusal(text_fixed.text)):
             res = text_fixed
             text = fixed
         elif text_fixed.text:
             res = ParsedToolResult(tool_calls=None, text=text_fixed.text, repair_error=text_fixed.repair_error)
             text = fixed
+    if (
+        active_tools
+        and not res.tool_calls
+        and (looks_like_bridge_refusal(res.text) or bool(res.repair_error))
+        and hasattr(rt, "_make_fresh_retry_runner")
+    ):
+        try:
+            fresh_raw, fresh_rid = rt._make_fresh_retry_runner(
+                ctx.parsed, ctx.acc, ctx.timeout, ctx.meta, ref_images=ctx.ref_images
+            )()
+        except Exception as exc:  # noqa: BLE001
+            rt.log.warning("Bridge Stage-2 fresh-thread retry failed, keeping fallback reply: %s", exc)
+            fresh_raw, fresh_rid = "", ""
+        if fresh_raw:
+            fresh_parsed = parse_bridged_reply(
+                fresh_raw, ctx.parsed.tools, tool_choice=ctx.parsed.tool_choice, request_id=fresh_rid
+            )
+            if fresh_parsed.tool_calls or (not fresh_parsed.repair_error and not looks_like_bridge_refusal(fresh_parsed.text)):
+                res = fresh_parsed
+                text = fresh_raw
+            else:
+                fallback_txt = (fresh_parsed.text or res.text or "").strip()
+                res = ParsedToolResult(tool_calls=None, text=fallback_txt, repair_error=fresh_parsed.repair_error)
+                text = fresh_raw or text
     return text, res
